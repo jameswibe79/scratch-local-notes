@@ -98,6 +98,8 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.document-editor/);
   assert.doesNotMatch(css, /\.title-line|\.body-text|\.writing-page/);
+  assert.match(css, /\.sidebar\s*\{[^}]*font-size:\s*0\.8125rem/s);
+  assert.match(css, /\.document-editor\s*\{[^}]*font-size:\s*0\.9375rem/s);
 
   const layoutProperties = new Set([
     "align-items",

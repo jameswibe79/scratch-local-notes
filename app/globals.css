@@ -119,7 +119,7 @@ button,
   outline: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font-size: 1.0625rem;
+  font-size: 0.9375rem;
   line-height: 1.7;
 }
 
@@ -170,7 +170,7 @@ button,
 
   .document-editor {
     padding: 1rem 0.75rem 3rem;
-    font-size: 1rem;
+    font-size: 0.9375rem;
     line-height: 1.65;
   }
 
