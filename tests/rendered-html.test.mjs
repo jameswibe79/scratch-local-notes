@@ -13,7 +13,9 @@ import {
   parseBackup,
   parseStoredNotes,
   reorderNote,
+  sanitizeStoredNotesValue,
   serializeBackup,
+  serializeStoredNotes,
   setNotePinned,
 } from "../app/note-store.mjs";
 import { getInterfaceLanguage, UI_TEXT } from "../app/ui-text.mjs";
@@ -75,20 +77,35 @@ test("derives the label from the first physical line", () => {
   );
 });
 
-test("migrates existing version 1 local notes without losing their order", () => {
-  const stored = parseStoredNotes(
-    JSON.stringify({
-      version: 1,
-      activeId: "second",
-      notes: [
-        { id: "first", title: "一", content: "", updatedAt: 1 },
-        { id: "second", title: "二", content: "正文", updatedAt: 2 },
-      ],
-    }),
-  );
+test("migrates version 1 notes and purges legacy trash data", () => {
+  const privateTrashText = "private-trash-text-that-must-not-survive";
+  const legacyValue = JSON.stringify({
+    version: 1,
+    activeId: "second",
+    notes: [
+      { id: "first", title: "一", content: "", updatedAt: 1 },
+      { id: "second", title: "二", content: "正文", updatedAt: 2 },
+    ],
+    trash: [
+      {
+        id: "old-trash",
+        note: {
+          id: "deleted",
+          title: privateTrashText,
+          content: privateTrashText,
+          updatedAt: 3,
+        },
+      },
+    ],
+  });
+  const sanitizedValue = sanitizeStoredNotesValue(legacyValue);
+  assert.doesNotMatch(sanitizedValue, /trash/i);
+  assert.doesNotMatch(sanitizedValue, new RegExp(privateTrashText));
+  const stored = parseStoredNotes(sanitizedValue);
 
   assert.deepEqual(stored, {
     version: 1,
+    revision: 0,
     activeId: "second",
     notes: [
       {
@@ -106,8 +123,12 @@ test("migrates existing version 1 local notes without losing their order", () =>
         pinned: false,
       },
     ],
-    trash: [],
   });
+
+  const migrated = serializeStoredNotes(stored);
+  assert.doesNotMatch(migrated, /trash/i);
+  assert.doesNotMatch(migrated, new RegExp(privateTrashText));
+  assert.equal(parseStoredNotes(migrated).revision, 0);
 
   const fallback = parseStoredNotes(
     JSON.stringify({
@@ -119,7 +140,7 @@ test("migrates existing version 1 local notes without losing their order", () =>
   assert.equal(fallback.activeId, "kept");
 });
 
-test("round-trips valid backups and rejects malformed replacements", () => {
+test("backs up only live notes and rejects malformed backups", () => {
   const store = {
     version: 1,
     activeId: "live",
@@ -132,25 +153,27 @@ test("round-trips valid backups and rejects malformed replacements", () => {
         pinned: true,
       },
     ],
-    trash: [
-      {
-        id: "trash-1",
-        note: {
-          id: "deleted",
-          title: "删除",
-          content: "",
-          updatedAt: 5,
-          pinned: false,
-        },
-        deletedAt: 20,
-        index: 0,
-        replacementId: null,
-        replacementCreatedAt: null,
-      },
-    ],
   };
-  const serialized = serializeBackup(store);
+  const serialized = serializeBackup({
+    ...store,
+    trash: [{ note: { content: "private-backup-trash" } }],
+  });
   assert.deepEqual(parseBackup(serialized), store);
+  assert.doesNotMatch(serialized, /trash/i);
+  assert.doesNotMatch(serialized, /private-backup-trash/);
+
+  const legacyBackup = JSON.parse(serialized);
+  legacyBackup.trash = [
+    {
+      id: "old-trash",
+      note: {
+        id: "deleted",
+        title: "private-deleted-title",
+        content: "private-deleted-content",
+      },
+    },
+  ];
+  assert.deepEqual(parseBackup(JSON.stringify(legacyBackup)), store);
 
   const valid = JSON.parse(serialized);
   assert.equal(valid.format, BACKUP_FORMAT);
@@ -162,32 +185,6 @@ test("round-trips valid backups and rejects malformed replacements", () => {
     {
       ...valid,
       notes: [{ ...valid.notes[0], pinned: "yes" }],
-    },
-    {
-      ...valid,
-      trash: [
-        {
-          ...valid.trash[0],
-          note: { ...valid.trash[0].note, id: "live" },
-        },
-      ],
-    },
-    {
-      ...valid,
-      trash: [
-        valid.trash[0],
-        { ...valid.trash[0], id: "trash-2" },
-      ],
-    },
-    {
-      ...valid,
-      trash: [
-        {
-          ...valid.trash[0],
-          replacementId: "placeholder",
-          replacementCreatedAt: null,
-        },
-      ],
     },
   ];
 
@@ -249,7 +246,8 @@ test("supports local persistence and writing-first interactions", async () => {
   ]);
 
   assert.match(page, /localStorage\.setItem\(STORAGE_KEY/);
-  assert.match(page, /const STORAGE_KEY = "zancun-local-notes-v1"/);
+  assert.match(page, /const STORAGE_KEY = "zancun-local-notes-v2"/);
+  assert.match(page, /const LEGACY_STORAGE_KEY = "zancun-local-notes-v1"/);
   assert.match(page, /type StoredNotes = \{[\s\S]*?version: 1;/);
   assert.match(page, /pagehide/);
   assert.match(page, /ArrowDown/);
@@ -262,8 +260,12 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.equal((page.match(/contentEditable=/g) ?? []).length, 1);
   assert.match(
     page,
-    /className="document-editor"[\s\S]{0,300}contentEditable="plaintext-only"/,
+    /className="document-editor"[\s\S]{0,300}contentEditable=\{canWrite \? "plaintext-only" : false\}/,
   );
+  assert.match(page, /navigator\.locks[\s\S]*?WRITER_LOCK_NAME/);
+  assert.match(page, /aria-readonly=\{!canWrite\}/);
+  assert.match(page, /writeAccessRef\.current/);
+  assert.match(page, /writerEpochRef\.current/);
   assert.match(page, /aria-multiline="true"/);
   assert.match(page, /documentTextToFields\(readEditorText\(editorRef\.current\)\)/);
   assert.match(page, /fieldsToDocumentText\(activeNote\)/);
@@ -278,21 +280,37 @@ test("supports local persistence and writing-first interactions", async () => {
     page,
     /<input[\s\S]{0,240}type="file"[\s\S]{0,240}accept="application\/json,\.json"[\s\S]{0,240}hidden/,
   );
-  assert.equal((page.match(/<dialog\b/g) ?? []).length, 2);
+  assert.equal((page.match(/<dialog\b/g) ?? []).length, 1);
   assert.match(page, /serializeBackup/);
   assert.match(page, /parseBackup/);
   assert.match(page, /URL\.revokeObjectURL/);
-  assert.match(page, /trash:\s*trashRef\.current/);
+  assert.match(page, /serializeStoredNotes/);
+  assert.match(page, /revisionRef/);
+  assert.match(page, /incoming\.revision < revisionRef\.current/);
+  assert.match(page, /staleWindowIgnored/);
+  assert.match(page, /persistSnapshot\(nextNotes, nextActiveId\)/);
+  assert.match(page, /expiresAt:\s*number/);
+  assert.match(page, /Date\.now\(\) \+ 8000/);
+  assert.match(page, /discardTransientDelete/);
+  assert.doesNotMatch(
+    page,
+    /trashRef|trashDialog|restoreTrashEntry|permanentlyDeleteTrashEntry/,
+  );
+  assert.doesNotMatch(page, /\btrash\b/i);
   assert.match(page, /draggable/);
   assert.match(page, /onDrop=/);
   assert.match(page, /setNotePinned/);
   assert.match(page, /moveNote/);
+  assert.match(page, /className="note-order-controls"/);
+  assert.match(page, />\s*↑\s*</);
+  assert.match(page, />\s*↓\s*</);
   assert.match(page, /document\.documentElement\.lang/);
   assert.match(page, /document\.title/);
   assert.doesNotMatch(page, /\bfetch\s*\(|XMLHttpRequest|WebSocket/);
 
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.document-editor/);
+  assert.match(css, /\.note-order-controls/);
   assert.doesNotMatch(css, /\.title-line|\.body-text|\.writing-page/);
   assert.match(css, /\.sidebar\s*\{[^}]*font-size:\s*0\.8125rem/s);
   assert.match(css, /\.document-editor\s*\{[^}]*font-size:\s*0\.9375rem/s);

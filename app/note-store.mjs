@@ -36,64 +36,6 @@ function normalizeNote(value, strict = false) {
   };
 }
 
-function normalizeTrashEntry(value, strict = false) {
-  if (!isRecord(value)) return null;
-  const note = normalizeNote(value.note, strict);
-  if (!note) return null;
-  const hasReplacementId =
-    typeof value.replacementId === "string" && value.replacementId.length > 0;
-  const hasReplacementCreatedAt =
-    typeof value.replacementCreatedAt === "number" &&
-    Number.isFinite(value.replacementCreatedAt);
-  if (
-    strict &&
-    (typeof value.id !== "string" ||
-      value.id.length === 0 ||
-      typeof value.deletedAt !== "number" ||
-      !Number.isFinite(value.deletedAt) ||
-      typeof value.index !== "number" ||
-      !Number.isSafeInteger(value.index) ||
-      value.index < 0 ||
-      !(
-        value.replacementId === null ||
-        hasReplacementId
-      ) ||
-      !(
-        value.replacementCreatedAt === undefined ||
-        value.replacementCreatedAt === null ||
-        hasReplacementCreatedAt
-      ) ||
-      hasReplacementId !== hasReplacementCreatedAt)
-  ) {
-    return null;
-  }
-
-  return {
-    id:
-      typeof value.id === "string" && value.id.length > 0
-        ? value.id
-        : `legacy-${note.id}`,
-    note,
-    deletedAt:
-      typeof value.deletedAt === "number" && Number.isFinite(value.deletedAt)
-        ? value.deletedAt
-        : Date.now(),
-    index:
-      typeof value.index === "number" && Number.isInteger(value.index)
-        ? Math.max(0, value.index)
-        : 0,
-    replacementId:
-      typeof value.replacementId === "string"
-        ? value.replacementId
-        : null,
-    replacementCreatedAt:
-      typeof value.replacementCreatedAt === "number" &&
-      Number.isFinite(value.replacementCreatedAt)
-        ? value.replacementCreatedAt
-        : null,
-  };
-}
-
 export function orderPinnedNotes(notes) {
   return [
     ...notes.filter((note) => note.pinned === true),
@@ -120,33 +62,22 @@ function normalizeStore(value, strict = false) {
   const notes = orderPinnedNotes(normalizedNotes);
   if (notes.length === 0) return null;
 
-  const trashIds = new Set();
-  const trashNoteIds = new Set();
-  const trash = [];
-  if (value.trash !== undefined && !Array.isArray(value.trash)) {
-    if (strict) return null;
-  } else if (Array.isArray(value.trash)) {
-    for (const candidate of value.trash) {
-      const entry = normalizeTrashEntry(candidate, strict);
-      if (
-        !entry ||
-        trashIds.has(entry.id) ||
-        trashNoteIds.has(entry.note.id) ||
-        noteIds.has(entry.note.id)
-      ) {
-        if (strict) return null;
-        continue;
-      }
-      trashIds.add(entry.id);
-      trashNoteIds.add(entry.note.id);
-      trash.push(entry);
-    }
-  }
   const hasActiveNote = notes.some((note) => note.id === value.activeId);
   if (strict && !hasActiveNote) return null;
   const activeId = hasActiveNote ? value.activeId : notes[0].id;
+  if (
+    strict &&
+    "revision" in value &&
+    (!Number.isSafeInteger(value.revision) || value.revision < 0)
+  ) {
+    return null;
+  }
+  const revision =
+    Number.isSafeInteger(value.revision) && value.revision >= 0
+      ? value.revision
+      : 0;
 
-  return { version: 1, activeId, notes, trash };
+  return { version: 1, revision, activeId, notes };
 }
 
 export function parseStoredNotes(value) {
@@ -156,6 +87,30 @@ export function parseStoredNotes(value) {
   } catch {
     return null;
   }
+}
+
+export function sanitizeStoredNotesValue(value) {
+  if (!value) return value;
+  try {
+    const parsed = JSON.parse(value);
+    if (!isRecord(parsed) || !("trash" in parsed)) return value;
+    delete parsed.trash;
+    return JSON.stringify(parsed);
+  } catch {
+    return value;
+  }
+}
+
+export function serializeStoredNotes(store) {
+  return JSON.stringify({
+    version: 1,
+    revision:
+      Number.isSafeInteger(store.revision) && store.revision >= 0
+        ? store.revision
+        : 0,
+    activeId: store.activeId,
+    notes: store.notes,
+  });
 }
 
 export function parseBackup(value) {
@@ -169,7 +124,13 @@ export function parseBackup(value) {
     ) {
       return null;
     }
-    return normalizeStore(parsed, true);
+    const normalized = normalizeStore(parsed, true);
+    if (!normalized) return null;
+    return {
+      version: 1,
+      activeId: normalized.activeId,
+      notes: normalized.notes,
+    };
   } catch {
     return null;
   }
@@ -183,7 +144,6 @@ export function serializeBackup(store) {
       version: 1,
       activeId: store.activeId,
       notes: store.notes,
-      trash: store.trash,
     },
     null,
     2,

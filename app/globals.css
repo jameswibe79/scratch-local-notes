@@ -26,6 +26,10 @@ button,
   cursor: pointer;
 }
 
+button[disabled] {
+  cursor: default;
+}
+
 .app-shell {
   width: 100%;
   height: 100dvh;
@@ -68,6 +72,13 @@ button,
   overflow-y: auto;
 }
 
+.note-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
 .note-tab {
   width: 100%;
   min-width: 0;
@@ -79,8 +90,21 @@ button,
   overflow: hidden;
 }
 
-.note-tab + .note-tab {
+.note-row + .note-row {
   margin-top: 0.125rem;
+}
+
+.note-order-controls {
+  display: flex;
+  align-items: center;
+}
+
+.note-order-controls button {
+  width: 1.75rem;
+  height: 2.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .note-label {
@@ -164,8 +188,7 @@ dialog {
 }
 
 .dialog-header,
-.dialog-actions,
-.trash-actions {
+.dialog-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -176,39 +199,20 @@ dialog {
   justify-content: space-between;
 }
 
-.dialog-section,
-.trash-list,
-.trash-copy {
+.dialog-section {
   min-width: 0;
   display: grid;
   gap: 0.5rem;
 }
 
-.dialog-section > p,
-.empty-trash {
+.dialog-section > p {
   margin: 0;
 }
 
 .dialog-actions button,
-.dialog-header button,
-.trash-actions button {
+.dialog-header button {
   min-height: 2rem;
   padding: 0.25rem;
-}
-
-.trash-row {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.trash-copy > span,
-.trash-copy > small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 @media (max-width: 45rem) {
@@ -236,6 +240,10 @@ dialog {
     padding: 0.25rem;
   }
 
+  .note-order-controls button {
+    height: 2.75rem;
+  }
+
   .document-editor {
     padding: 1rem 0.75rem 3rem;
     font-size: 0.9375rem;
@@ -249,9 +257,5 @@ dialog {
 
   .workspace-footer > span:first-child {
     flex: 1 1 100%;
-  }
-
-  .trash-row {
-    grid-template-columns: minmax(0, 1fr);
   }
 }

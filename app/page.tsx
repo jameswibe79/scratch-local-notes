@@ -25,7 +25,9 @@ import {
   parseBackup,
   parseStoredNotes,
   reorderNote,
+  sanitizeStoredNotesValue,
   serializeBackup,
+  serializeStoredNotes,
   setNotePinned,
 } from "./note-store.mjs";
 import { getInterfaceLanguage, UI_TEXT } from "./ui-text.mjs";
@@ -38,32 +40,34 @@ type Note = {
   pinned?: boolean;
 };
 
-type TrashedNote = {
-  id: string;
+type StoredNotes = {
+  version: 1;
+  revision: number;
+  activeId: string;
+  notes: Note[];
+};
+
+type BackupNotes = Omit<StoredNotes, "revision">;
+
+type SaveState = "loading" | "dirty" | "saved" | "error";
+type AccessMode =
+  | "checking"
+  | "write"
+  | "read"
+  | "unsupported"
+  | "blocked";
+
+type DeletedNote = {
   note: Note;
-  deletedAt: number;
   index: number;
   replacementId: string | null;
   replacementCreatedAt: number | null;
+  expiresAt: number;
 };
 
-type StoredNotes = {
-  version: 1;
-  activeId: string;
-  notes: Note[];
-  trash: TrashedNote[];
-};
-
-type SaveState = "loading" | "dirty" | "saved" | "error";
-
-type DeletedNote = {
-  trashId: string;
-  note: Note;
-  index: number;
-  replacementId: string | null;
-};
-
-const STORAGE_KEY = "zancun-local-notes-v1";
+const STORAGE_KEY = "zancun-local-notes-v2";
+const LEGACY_STORAGE_KEY = "zancun-local-notes-v1";
+const WRITER_LOCK_NAME = "zancun-local-notes-writer";
 const MAX_BACKUP_SIZE = 5 * 1024 * 1024;
 
 const firstNote: Note = {
@@ -98,14 +102,6 @@ function displayTitle(title: string, unnamed: string) {
 
 function noteTabId(id: string) {
   return `note-tab-${encodeURIComponent(id).replaceAll("%", "_")}`;
-}
-
-function formatDeletedDate(timestamp: number, language: "zh" | "en") {
-  return new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en", {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  }).format(new Date(timestamp));
 }
 
 function readEditorText(element: HTMLElement | null) {
@@ -144,24 +140,28 @@ export default function Home() {
   const [activeId, setActiveId] = useState(firstNote.id);
   const [ready, setReady] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("loading");
-  const [trash, setTrash] = useState<TrashedNote[]>([]);
+  const [accessMode, setAccessMode] = useState<AccessMode>("checking");
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const editorRef = useRef<HTMLElement>(null);
   const textRef = useRef(text);
   const manageDialogRef = useRef<HTMLDialogElement>(null);
-  const trashDialogRef = useRef<HTMLDialogElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
   const editorNoteIdRef = useRef<string | null>(null);
   const composingRef = useRef(false);
   const draggedNoteIdRef = useRef<string | null>(null);
   const tabRefs = useRef<Array<HTMLDivElement | null>>([]);
   const notesRef = useRef(notes);
-  const trashRef = useRef(trash);
   const activeIdRef = useRef(activeId);
+  const revisionRef = useRef(0);
+  const lastStoredValueRef = useRef<string | null>(null);
   const readyRef = useRef(false);
   const dirtyRef = useRef(false);
+  const writeAccessRef = useRef(false);
+  const exclusiveLockRef = useRef(false);
+  const writerEpochRef = useRef(0);
+  const canonicalValidatedRef = useRef(false);
   const deletedNoteRef = useRef<DeletedNote | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const deleteTimerRef = useRef<number | null>(null);
@@ -171,32 +171,53 @@ export default function Home() {
     () => notes.find((note) => note.id === activeId) ?? notes[0],
     [activeId, notes],
   );
-  const persistNow = useCallback(() => {
-    if (!readyRef.current) return false;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+  const persistSnapshot = useCallback(
+    (nextNotes: Note[], nextActiveId: string) => {
+      if (!readyRef.current || !writeAccessRef.current) return false;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
 
-    try {
-      const stored: StoredNotes = {
-        version: 1,
-        activeId: activeIdRef.current,
-        notes: notesRef.current,
-        trash: trashRef.current,
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
-      dirtyRef.current = false;
-      setSaveState("saved");
-      return true;
-    } catch {
-      setSaveState("error");
-      return false;
-    }
-  }, []);
+      try {
+        const currentStoredValue = localStorage.getItem(STORAGE_KEY);
+        if (currentStoredValue !== lastStoredValueRef.current) {
+          setSaveState("error");
+          return false;
+        }
+        const nextRevision = revisionRef.current + 1;
+        const stored: StoredNotes = {
+          version: 1,
+          revision: nextRevision,
+          activeId: nextActiveId,
+          notes: nextNotes,
+        };
+        const serialized = serializeStoredNotes(stored);
+        localStorage.setItem(STORAGE_KEY, serialized);
+        if (localStorage.getItem(STORAGE_KEY) !== serialized) {
+          throw new Error("Local storage verification failed");
+        }
+        revisionRef.current = nextRevision;
+        lastStoredValueRef.current = serialized;
+        canonicalValidatedRef.current = true;
+        dirtyRef.current = false;
+        setSaveState("saved");
+        return true;
+      } catch {
+        setSaveState("error");
+        return false;
+      }
+    },
+    [],
+  );
+
+  const persistNow = useCallback(
+    () => persistSnapshot(notesRef.current, activeIdRef.current),
+    [persistSnapshot],
+  );
 
   const queueSave = useCallback(() => {
-    if (!readyRef.current) return;
+    if (!readyRef.current || !writeAccessRef.current) return;
     dirtyRef.current = true;
     setSaveState("dirty");
     if (saveTimerRef.current !== null) {
@@ -205,46 +226,15 @@ export default function Home() {
     saveTimerRef.current = window.setTimeout(persistNow, 300);
   }, [persistNow]);
 
-  const applySnapshot = useCallback(
-    (
-      nextNotes: Note[],
-      nextActiveId: string,
-      nextTrash: TrashedNote[],
-      shouldSave = true,
-    ) => {
+  const applyState = useCallback(
+    (nextNotes: Note[], nextActiveId: string, shouldSave = true) => {
       notesRef.current = nextNotes;
       activeIdRef.current = nextActiveId;
-      trashRef.current = nextTrash;
       setNotes(nextNotes);
       setActiveId(nextActiveId);
-      setTrash(nextTrash);
       if (shouldSave) queueSave();
     },
     [queueSave],
-  );
-
-  const applyState = useCallback(
-    (nextNotes: Note[], nextActiveId: string, shouldSave = true) => {
-      applySnapshot(
-        nextNotes,
-        nextActiveId,
-        trashRef.current,
-        shouldSave,
-      );
-    },
-    [applySnapshot],
-  );
-
-  const applyTrash = useCallback(
-    (nextTrash: TrashedNote[], shouldSave = true) => {
-      applySnapshot(
-        notesRef.current,
-        activeIdRef.current,
-        nextTrash,
-        shouldSave,
-      );
-    },
-    [applySnapshot],
   );
 
   const updateDeletedNote = useCallback((value: DeletedNote | null) => {
@@ -275,8 +265,8 @@ export default function Home() {
       options: { focusEditor?: boolean } = {},
     ) => {
       if (id !== activeIdRef.current) {
-        persistNow();
-        applyState(notesRef.current, id);
+        if (writeAccessRef.current) persistNow();
+        applyState(notesRef.current, id, writeAccessRef.current);
       }
       if (options.focusEditor) {
         focusWritingArea();
@@ -286,6 +276,7 @@ export default function Home() {
   );
 
   const addNote = useCallback(() => {
+    if (!writeAccessRef.current) return;
     persistNow();
     const note = makeNote();
     applyState([...notesRef.current, note], note.id);
@@ -294,6 +285,7 @@ export default function Home() {
 
   const updateActiveNote = useCallback(
     (updates: Partial<Pick<Note, "title" | "content">>) => {
+      if (!writeAccessRef.current) return;
       const currentId = activeIdRef.current;
       const nextNotes = notesRef.current.map((note) =>
         note.id === currentId
@@ -311,42 +303,44 @@ export default function Home() {
 
   const removeNote = useCallback(
     (note: Note) => {
+      if (!writeAccessRef.current) return;
       const currentNotes = notesRef.current;
       const index = currentNotes.findIndex((item) => item.id === note.id);
       if (index < 0) return;
-      if (currentNotes.length === 1 && fieldsToDocumentText(note) === "") {
+      const currentNote = currentNotes[index];
+      if (
+        currentNotes.length === 1 &&
+        fieldsToDocumentText(currentNote) === ""
+      ) {
         showFeedback(textRef.current.alreadyBlank);
         return;
       }
 
-      const remaining = currentNotes.filter((item) => item.id !== note.id);
+      const remaining = currentNotes.filter(
+        (item) => item.id !== currentNote.id,
+      );
       const replacement = remaining.length === 0 ? makeNote() : null;
       const nextNotes = replacement ? [replacement] : remaining;
-      const deletingActive = activeIdRef.current === note.id;
+      const deletingActive = activeIdRef.current === currentNote.id;
       const nextActiveId = deletingActive
         ? nextNotes[Math.min(index, nextNotes.length - 1)].id
         : activeIdRef.current;
-      const trashEntry: TrashedNote = {
-        id: makeId(),
-        note,
-        deletedAt: Date.now(),
+      const expiresAt = Date.now() + 8000;
+      const deleted: DeletedNote = {
+        note: currentNote,
         index,
         replacementId: replacement?.id ?? null,
         replacementCreatedAt: replacement?.updatedAt ?? null,
-      };
-      const deleted: DeletedNote = {
-        trashId: trashEntry.id,
-        note,
-        index,
-        replacementId: replacement?.id ?? null,
+        expiresAt,
       };
 
+      if (!persistSnapshot(nextNotes, nextActiveId)) {
+        showFeedback(textRef.current.deleteFailed);
+        return;
+      }
+
       updateDeletedNote(deleted);
-      applySnapshot(
-        nextNotes,
-        nextActiveId,
-        [trashEntry, ...trashRef.current],
-      );
+      applyState(nextNotes, nextActiveId, false);
 
       if (deleteTimerRef.current !== null) {
         window.clearTimeout(deleteTimerRef.current);
@@ -361,27 +355,43 @@ export default function Home() {
       );
       window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
     },
-    [applySnapshot, showFeedback, updateDeletedNote],
+    [applyState, persistSnapshot, showFeedback, updateDeletedNote],
   );
 
   const undoDelete = useCallback(() => {
+    if (!writeAccessRef.current) return;
     const deleted = deletedNoteRef.current;
     if (!deleted) return;
+    if (Date.now() >= deleted.expiresAt) {
+      updateDeletedNote(null);
+      showFeedback(textRef.current.undoExpired);
+      return;
+    }
 
-    const currentNotes = deleted.replacementId
-      ? notesRef.current.filter((note) => note.id !== deleted.replacementId)
-      : [...notesRef.current];
+    let currentNotes = notesRef.current;
+    if (deleted.replacementId && deleted.replacementCreatedAt !== null) {
+      currentNotes = currentNotes.filter((note) => {
+        const isUntouchedPlaceholder =
+          note.id === deleted.replacementId &&
+          note.updatedAt === deleted.replacementCreatedAt &&
+          note.pinned !== true &&
+          fieldsToDocumentText(note) === "";
+        return !isUntouchedPlaceholder;
+      });
+    }
+    currentNotes = [...currentNotes];
     currentNotes.splice(
       Math.min(deleted.index, currentNotes.length),
       0,
       deleted.note,
     );
     const nextNotes = orderPinnedNotes(currentNotes);
-    applySnapshot(
-      nextNotes,
-      deleted.note.id,
-      trashRef.current.filter((entry) => entry.id !== deleted.trashId),
-    );
+    if (!persistSnapshot(nextNotes, deleted.note.id)) {
+      showFeedback(textRef.current.restoreFailed);
+      return;
+    }
+    editorNoteIdRef.current = null;
+    applyState(nextNotes, deleted.note.id, false);
     updateDeletedNote(null);
     if (deleteTimerRef.current !== null) {
       window.clearTimeout(deleteTimerRef.current);
@@ -389,7 +399,13 @@ export default function Home() {
     }
     showFeedback(textRef.current.restored);
     focusWritingArea();
-  }, [applySnapshot, focusWritingArea, showFeedback, updateDeletedNote]);
+  }, [
+    applyState,
+    focusWritingArea,
+    persistSnapshot,
+    showFeedback,
+    updateDeletedNote,
+  ]);
 
   const copyCurrentNote = useCallback(async () => {
     const note = notesRef.current.find(
@@ -420,11 +436,11 @@ export default function Home() {
   }, [showFeedback]);
 
   const exportBackup = useCallback(() => {
+    if (!writeAccessRef.current) return;
     const backup = serializeBackup({
       version: 1,
       activeId: activeIdRef.current,
       notes: notesRef.current,
-      trash: trashRef.current,
     });
     const blob = new Blob([backup], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -442,6 +458,8 @@ export default function Home() {
 
   const handleBackupFile = useCallback(
     async (event: ReactChangeEvent<HTMLInputElement>) => {
+      if (!writeAccessRef.current) return;
+      const writerEpoch = writerEpochRef.current;
       const file = event.currentTarget.files?.[0];
       event.currentTarget.value = "";
       if (!file) return;
@@ -451,39 +469,45 @@ export default function Home() {
       }
 
       try {
-        const restored = parseBackup(await file.text()) as StoredNotes | null;
+        const restored = parseBackup(await file.text()) as BackupNotes | null;
+        if (
+          !writeAccessRef.current ||
+          document.visibilityState === "hidden" ||
+          writerEpochRef.current !== writerEpoch
+        ) {
+          showFeedback(textRef.current.restoreInterrupted);
+          return;
+        }
         if (!restored) {
           showFeedback(textRef.current.backupInvalid);
           return;
         }
         if (
           !window.confirm(
-            textRef.current.restoreConfirm(
-              restored.notes.length,
-              restored.trash.length,
-            ),
+            textRef.current.restoreConfirm(restored.notes.length),
           )
         ) {
           return;
         }
+        if (
+          !writeAccessRef.current ||
+          document.visibilityState === "hidden" ||
+          writerEpochRef.current !== writerEpoch
+        ) {
+          showFeedback(textRef.current.restoreInterrupted);
+          return;
+        }
 
-        if (saveTimerRef.current !== null) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
+        const saved = persistSnapshot(restored.notes, restored.activeId);
+        if (saved) {
+          if (deleteTimerRef.current !== null) {
+            window.clearTimeout(deleteTimerRef.current);
+            deleteTimerRef.current = null;
+          }
+          updateDeletedNote(null);
+          editorNoteIdRef.current = null;
+          applyState(restored.notes, restored.activeId, false);
         }
-        if (deleteTimerRef.current !== null) {
-          window.clearTimeout(deleteTimerRef.current);
-          deleteTimerRef.current = null;
-        }
-        updateDeletedNote(null);
-        editorNoteIdRef.current = null;
-        applySnapshot(
-          restored.notes,
-          restored.activeId,
-          restored.trash,
-          false,
-        );
-        const saved = persistNow();
         manageDialogRef.current?.close();
         showFeedback(
           saved
@@ -496,15 +520,16 @@ export default function Home() {
       }
     },
     [
-      applySnapshot,
+      applyState,
       focusWritingArea,
-      persistNow,
+      persistSnapshot,
       showFeedback,
       updateDeletedNote,
     ],
   );
 
   const toggleActivePin = useCallback(() => {
+    if (!writeAccessRef.current) return;
     const current = notesRef.current.find(
       (note) => note.id === activeIdRef.current,
     );
@@ -519,6 +544,7 @@ export default function Home() {
 
   const moveActiveNote = useCallback(
     (direction: -1 | 1) => {
+      if (!writeAccessRef.current) return;
       const currentId = activeIdRef.current;
       const nextNotes = moveNote(notesRef.current, currentId, direction);
       if (nextNotes === notesRef.current) return;
@@ -530,6 +556,7 @@ export default function Home() {
 
   const handleNoteDrop = useCallback(
     (event: ReactDragEvent<HTMLDivElement>, targetId: string) => {
+      if (!writeAccessRef.current) return;
       event.preventDefault();
       const draggedId = draggedNoteIdRef.current;
       draggedNoteIdRef.current = null;
@@ -549,96 +576,74 @@ export default function Home() {
     [applyState, showFeedback],
   );
 
-  const openTrash = useCallback(() => {
-    manageDialogRef.current?.close();
-    window.setTimeout(() => trashDialogRef.current?.showModal(), 0);
-  }, []);
-
-  const restoreTrashEntry = useCallback(
-    (trashId: string) => {
-      const entry = trashRef.current.find((item) => item.id === trashId);
-      if (!entry) return;
-
-      let restoredNote = entry.note;
-      let restoredAsCopy = false;
-      if (notesRef.current.some((note) => note.id === restoredNote.id)) {
-        restoredNote = { ...restoredNote, id: makeId() };
-        restoredAsCopy = true;
+  const loadStoredNotes = useCallback((normalizeValue: boolean) => {
+    try {
+      const currentStoredValue = localStorage.getItem(STORAGE_KEY);
+      const sourceValue =
+        currentStoredValue ?? localStorage.getItem(LEGACY_STORAGE_KEY);
+      const sanitizedStoredValue = sanitizeStoredNotesValue(sourceValue);
+      const stored = parseStoredNotes(sanitizedStoredValue) as StoredNotes | null;
+      if (stored) {
+        const initialSerialized = serializeStoredNotes(stored);
+        const normalizedStored =
+          normalizeValue && initialSerialized !== currentStoredValue
+            ? { ...stored, revision: stored.revision + 1 }
+            : stored;
+        const serialized = serializeStoredNotes(normalizedStored);
+        if (normalizeValue) {
+          localStorage.setItem(STORAGE_KEY, serialized);
+          if (localStorage.getItem(STORAGE_KEY) !== serialized) {
+            throw new Error("Local storage verification failed");
+          }
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          canonicalValidatedRef.current = true;
+        } else {
+          canonicalValidatedRef.current = currentStoredValue !== null;
+        }
+        notesRef.current = normalizedStored.notes;
+        activeIdRef.current = normalizedStored.activeId;
+        revisionRef.current = normalizedStored.revision;
+        lastStoredValueRef.current = normalizeValue
+          ? serialized
+          : currentStoredValue;
+        editorNoteIdRef.current = null;
+        setNotes(normalizedStored.notes);
+        setActiveId(normalizedStored.activeId);
+      } else {
+        revisionRef.current = 0;
+        lastStoredValueRef.current = currentStoredValue;
+        if (sourceValue !== null) {
+          canonicalValidatedRef.current = false;
+          setSaveState("error");
+          return false;
+        }
+        if (normalizeValue) {
+          const initial: StoredNotes = {
+            version: 1,
+            revision: 1,
+            activeId: activeIdRef.current,
+            notes: notesRef.current,
+          };
+          const serialized = serializeStoredNotes(initial);
+          localStorage.setItem(STORAGE_KEY, serialized);
+          if (localStorage.getItem(STORAGE_KEY) !== serialized) {
+            throw new Error("Local storage verification failed");
+          }
+          revisionRef.current = initial.revision;
+          lastStoredValueRef.current = serialized;
+          canonicalValidatedRef.current = true;
+        } else {
+          canonicalValidatedRef.current = false;
+        }
       }
-
-      let currentNotes = notesRef.current;
-      if (entry.replacementId && entry.replacementCreatedAt !== null) {
-        currentNotes = currentNotes.filter((note) => {
-          const isUntouchedPlaceholder =
-            note.id === entry.replacementId &&
-            note.updatedAt === entry.replacementCreatedAt &&
-            note.pinned !== true &&
-            fieldsToDocumentText(note) === "";
-          return !isUntouchedPlaceholder;
-        });
-      }
-
-      const inserted = [...currentNotes];
-      inserted.splice(
-        Math.min(entry.index, inserted.length),
-        0,
-        restoredNote,
-      );
-      const nextNotes = orderPinnedNotes(inserted);
-      const nextTrash = trashRef.current.filter((item) => item.id !== trashId);
-      editorNoteIdRef.current = null;
-      applySnapshot(nextNotes, restoredNote.id, nextTrash);
-      updateDeletedNote(null);
-      trashDialogRef.current?.close();
-      showFeedback(
-        restoredAsCopy
-          ? textRef.current.restoredAsCopy
-          : textRef.current.restored,
-      );
-      focusWritingArea();
-    },
-    [
-      applySnapshot,
-      focusWritingArea,
-      showFeedback,
-      updateDeletedNote,
-    ],
-  );
-
-  const permanentlyDeleteTrashEntry = useCallback(
-    (trashId: string) => {
-      const entry = trashRef.current.find((item) => item.id === trashId);
-      if (!entry) return;
-      if (
-        !window.confirm(
-          textRef.current.deleteForeverConfirm(
-            displayTitle(entry.note.title, textRef.current.unnamed),
-          ),
-        )
-      ) {
-        return;
-      }
-      applyTrash(trashRef.current.filter((item) => item.id !== trashId));
-      if (deletedNoteRef.current?.trashId === trashId) updateDeletedNote(null);
-      showFeedback(textRef.current.deletedForever);
-    },
-    [applyTrash, showFeedback, updateDeletedNote],
-  );
-
-  const clearTrash = useCallback(() => {
-    if (trashRef.current.length === 0) return;
-    if (
-      !window.confirm(
-        textRef.current.clearTrashConfirm(trashRef.current.length),
-      )
-    ) {
-      return;
+      setSaveState("saved");
+      return true;
+    } catch {
+      canonicalValidatedRef.current = false;
+      setSaveState("error");
+      return false;
     }
-    applyTrash([]);
-    updateDeletedNote(null);
-    trashDialogRef.current?.close();
-    showFeedback(textRef.current.trashCleared);
-  }, [applyTrash, showFeedback, updateDeletedNote]);
+  }, []);
 
   useEffect(() => {
     const applySystemLanguage = () => {
@@ -659,25 +664,175 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    try {
-      const stored = parseStoredNotes(
-        localStorage.getItem(STORAGE_KEY),
-      ) as StoredNotes | null;
-      if (stored) {
-        notesRef.current = stored.notes;
-        trashRef.current = stored.trash;
-        activeIdRef.current = stored.activeId;
-        setNotes(stored.notes);
-        setTrash(stored.trash);
-        setActiveId(stored.activeId);
-      }
-      setSaveState("saved");
-    } catch {
-      setSaveState("error");
-    }
+    loadStoredNotes(false);
     readyRef.current = true;
     setReady(true);
-  }, []);
+  }, [loadStoredNotes]);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    if (!("locks" in navigator)) {
+      setAccessMode("unsupported");
+      setSaveState("error");
+      return;
+    }
+
+    let active = true;
+    let lockFailed = false;
+    let controller: AbortController | null = null;
+    let releaseLock: (() => void) | null = null;
+    let waitingTimer: number | null = null;
+    let holdingLock = false;
+
+    const discardUndo = () => {
+      updateDeletedNote(null);
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
+        deleteTimerRef.current = null;
+      }
+    };
+
+    const startLockRequest = () => {
+      if (!active || document.visibilityState === "hidden" || controller) {
+        return;
+      }
+
+      const requestController = new AbortController();
+      controller = requestController;
+      let waitingWasShown = false;
+      const holdLock = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      waitingTimer = window.setTimeout(() => {
+        if (!active || holdingLock) return;
+        waitingWasShown = true;
+        setAccessMode("read");
+      }, 120);
+
+      void navigator.locks
+        .request(
+          WRITER_LOCK_NAME,
+          { mode: "exclusive", signal: requestController.signal },
+          async () => {
+            if (!active || document.visibilityState === "hidden") return;
+            if (waitingTimer !== null) {
+              window.clearTimeout(waitingTimer);
+              waitingTimer = null;
+            }
+            holdingLock = true;
+            writeAccessRef.current = true;
+            exclusiveLockRef.current = true;
+            writerEpochRef.current += 1;
+            if (!loadStoredNotes(true)) {
+              lockFailed = true;
+              writerEpochRef.current += 1;
+              writeAccessRef.current = false;
+              exclusiveLockRef.current = false;
+              setAccessMode("blocked");
+              return;
+            }
+            setAccessMode("write");
+            if (waitingWasShown) {
+              showFeedback(textRef.current.editingAvailable);
+            }
+            await holdLock;
+          },
+        )
+        .catch((error: unknown) => {
+          if (
+            active &&
+            !(error instanceof DOMException && error.name === "AbortError")
+          ) {
+            if (waitingTimer !== null) {
+              window.clearTimeout(waitingTimer);
+              waitingTimer = null;
+            }
+            lockFailed = true;
+            setAccessMode("unsupported");
+            setSaveState("error");
+          }
+        })
+        .finally(() => {
+          if (controller === requestController) {
+            controller = null;
+            releaseLock = null;
+            holdingLock = false;
+          }
+          if (
+            active &&
+            !lockFailed &&
+            document.visibilityState !== "hidden"
+          ) {
+            startLockRequest();
+          }
+        });
+    };
+
+    const releaseCurrentRequest = () => {
+      discardUndo();
+      if (holdingLock && writeAccessRef.current) {
+        composingRef.current = false;
+        const current = notesRef.current.find(
+          (note) => note.id === activeIdRef.current,
+        );
+        const fields =
+          editorNoteIdRef.current === activeIdRef.current
+            ? documentTextToFields(readEditorText(editorRef.current))
+            : null;
+        if (
+          current &&
+          fields &&
+          (current.title !== fields.title || current.content !== fields.content)
+        ) {
+          updateActiveNote(fields);
+        }
+        if (dirtyRef.current && !persistNow()) return false;
+      }
+      if (waitingTimer !== null) {
+        window.clearTimeout(waitingTimer);
+        waitingTimer = null;
+      }
+      writerEpochRef.current += 1;
+      writeAccessRef.current = false;
+      exclusiveLockRef.current = false;
+      setAccessMode("checking");
+      if (holdingLock) releaseLock?.();
+      else controller?.abort();
+      return true;
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        releaseCurrentRequest();
+      } else {
+        startLockRequest();
+      }
+    };
+
+    startLockRequest();
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (waitingTimer !== null) window.clearTimeout(waitingTimer);
+      discardUndo();
+      if (writeAccessRef.current && dirtyRef.current) persistNow();
+      writerEpochRef.current += 1;
+      writeAccessRef.current = false;
+      exclusiveLockRef.current = false;
+      if (holdingLock) releaseLock?.();
+      else controller?.abort();
+    };
+  }, [
+    loadStoredNotes,
+    persistNow,
+    ready,
+    showFeedback,
+    updateActiveNote,
+    updateDeletedNote,
+  ]);
 
   useEffect(() => {
     if (!ready || editorNoteIdRef.current === activeNote.id) return;
@@ -686,38 +841,172 @@ export default function Home() {
   }, [activeNote, ready]);
 
   useEffect(() => {
-    const flushWhenLeaving = () => persistNow();
-    const flushWhenHidden = () => {
-      if (document.visibilityState === "hidden") persistNow();
+    const discardTransientDelete = () => {
+      updateDeletedNote(null);
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
+        deleteTimerRef.current = null;
+      }
     };
-
+    const flushWhenLeaving = () => {
+      discardTransientDelete();
+      if (
+        writeAccessRef.current &&
+        editorNoteIdRef.current === activeIdRef.current
+      ) {
+        composingRef.current = false;
+        const current = notesRef.current.find(
+          (note) => note.id === activeIdRef.current,
+        );
+        const fields = documentTextToFields(readEditorText(editorRef.current));
+        if (
+          current &&
+          (current.title !== fields.title || current.content !== fields.content)
+        ) {
+          updateActiveNote(fields);
+        }
+      }
+      persistNow();
+    };
     window.addEventListener("pagehide", flushWhenLeaving);
-    document.addEventListener("visibilitychange", flushWhenHidden);
     return () => {
       window.removeEventListener("pagehide", flushWhenLeaving);
-      document.removeEventListener("visibilitychange", flushWhenHidden);
     };
-  }, [persistNow]);
+  }, [persistNow, updateActiveNote, updateDeletedNote]);
 
   useEffect(() => {
-    const warnAboutAnotherWindow = (event: StorageEvent) => {
+    const syncAnotherWindow = (event: StorageEvent) => {
+      if (event.key === LEGACY_STORAGE_KEY) {
+        try {
+          const canonicalValue = localStorage.getItem(STORAGE_KEY);
+          if (
+            canonicalValidatedRef.current &&
+            parseStoredNotes(sanitizeStoredNotesValue(canonicalValue))
+          ) {
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+          }
+        } catch {
+          setSaveState("error");
+        }
+        return;
+      }
       if (event.key !== STORAGE_KEY) return;
-      showFeedback(textRef.current.anotherWindow);
+
+      const sanitizedValue = sanitizeStoredNotesValue(event.newValue);
+      const incoming = parseStoredNotes(sanitizedValue) as StoredNotes | null;
+
+      if (exclusiveLockRef.current && writeAccessRef.current) {
+        try {
+          const current = notesRef.current.find(
+            (note) => note.id === activeIdRef.current,
+          );
+          const fields =
+            editorNoteIdRef.current === activeIdRef.current
+              ? documentTextToFields(readEditorText(editorRef.current))
+              : null;
+          if (
+            current &&
+            fields &&
+            (current.title !== fields.title || current.content !== fields.content)
+          ) {
+            updateActiveNote(fields);
+          }
+          if (saveTimerRef.current !== null) {
+            window.clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          const repaired: StoredNotes = {
+            version: 1,
+            revision:
+              Math.max(revisionRef.current, incoming?.revision ?? 0) + 1,
+            activeId: activeIdRef.current,
+            notes: notesRef.current,
+          };
+          const serialized = serializeStoredNotes(repaired);
+          localStorage.setItem(STORAGE_KEY, serialized);
+          if (localStorage.getItem(STORAGE_KEY) !== serialized) {
+            throw new Error("Local storage verification failed");
+          }
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          revisionRef.current = repaired.revision;
+          lastStoredValueRef.current = serialized;
+          canonicalValidatedRef.current = true;
+          dirtyRef.current = false;
+          setSaveState("saved");
+          showFeedback(textRef.current.staleWindowIgnored);
+        } catch {
+          setSaveState("error");
+        }
+        return;
+      }
+
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      dirtyRef.current = false;
+      updateDeletedNote(null);
+      editorNoteIdRef.current = null;
+
+      if (event.newValue === null) {
+        const blankNote = makeNote();
+        revisionRef.current = 0;
+        lastStoredValueRef.current = null;
+        canonicalValidatedRef.current = false;
+        applyState([blankNote], blankNote.id, false);
+        setSaveState("saved");
+        showFeedback(textRef.current.anotherWindowSynced);
+        return;
+      }
+
+      if (!incoming) {
+        lastStoredValueRef.current = sanitizedValue;
+        canonicalValidatedRef.current = false;
+        setSaveState("error");
+        return;
+      }
+
+      const serialized = serializeStoredNotes(incoming);
+      if (incoming.revision < revisionRef.current) return;
+      if (incoming.revision === revisionRef.current) {
+        if (serialized !== lastStoredValueRef.current) {
+          canonicalValidatedRef.current = false;
+          setSaveState("error");
+          showFeedback(textRef.current.windowConflict);
+        } else {
+          canonicalValidatedRef.current = true;
+        }
+        return;
+      }
+      revisionRef.current = incoming.revision;
+      lastStoredValueRef.current = serialized;
+      canonicalValidatedRef.current = true;
+      applyState(incoming.notes, incoming.activeId, false);
+      setSaveState("saved");
+      showFeedback(textRef.current.anotherWindowSynced);
     };
 
-    window.addEventListener("storage", warnAboutAnotherWindow);
-    return () => window.removeEventListener("storage", warnAboutAnotherWindow);
-  }, [showFeedback]);
+    window.addEventListener("storage", syncAnotherWindow);
+    return () => window.removeEventListener("storage", syncAnotherWindow);
+  }, [applyState, showFeedback, updateActiveNote, updateDeletedNote]);
 
   useEffect(() => {
     const handleGlobalKeys = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing || composingRef.current) return;
       const command = event.metaKey || event.ctrlKey;
-      if (command && event.key.toLowerCase() === "n") {
+      if (
+        writeAccessRef.current &&
+        command &&
+        event.key.toLowerCase() === "n"
+      ) {
         event.preventDefault();
         addNote();
       }
-      if (command && event.key.toLowerCase() === "s") {
+      if (
+        writeAccessRef.current &&
+        command &&
+        event.key.toLowerCase() === "s"
+      ) {
         event.preventDefault();
         const saved = persistNow();
         showFeedback(
@@ -747,34 +1036,26 @@ export default function Home() {
 
   useEffect(() => {
     return () => {
-      if (saveTimerRef.current !== null) {
+      if (readyRef.current && dirtyRef.current) {
+        persistNow();
+      } else if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
-      if (readyRef.current && dirtyRef.current) {
-        try {
-          const stored: StoredNotes = {
-            version: 1,
-            activeId: activeIdRef.current,
-            notes: notesRef.current,
-            trash: trashRef.current,
-          };
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
-        } catch {
-          // The page is already leaving; the visible save state handled the error.
-        }
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
       }
-      if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current);
       if (feedbackTimerRef.current !== null) {
         window.clearTimeout(feedbackTimerRef.current);
       }
     };
-  }, []);
+  }, [persistNow]);
 
   const handleTabKeyDown = (
     event: ReactKeyboardEvent<HTMLDivElement>,
     index: number,
   ) => {
     if (
+      writeAccessRef.current &&
       event.altKey &&
       (event.key === "ArrowUp" || event.key === "ArrowDown")
     ) {
@@ -807,8 +1088,8 @@ export default function Home() {
 
     event.preventDefault();
     const note = notes[nextIndex];
-    persistNow();
-    applyState(notesRef.current, note.id);
+    if (writeAccessRef.current) persistNow();
+    applyState(notesRef.current, note.id, writeAccessRef.current);
     window.setTimeout(() => tabRefs.current[nextIndex]?.focus(), 0);
   };
 
@@ -826,6 +1107,14 @@ export default function Home() {
     saved: text.local,
     error: text.saveError,
   }[saveState];
+  const accessMessage = {
+    checking: text.checkingEditor,
+    write: saveMessage,
+    read: text.anotherWindowReadOnly,
+    unsupported: text.safeEditingUnavailable,
+    blocked: text.localDataUnavailable,
+  }[accessMode];
+  const canWrite = accessMode === "write";
   const characterCount = fieldsToDocumentText(activeNote).replace(/\s/g, "").length;
   return (
     <main className="app-shell" aria-busy={!ready}>
@@ -851,6 +1140,7 @@ export default function Home() {
             className="new-note-button"
             aria-label={text.newNote}
             title={text.newNote}
+            disabled={!canWrite}
             onClick={addNote}
           >
             ＋
@@ -869,48 +1159,90 @@ export default function Home() {
 
             return (
               <div
-                ref={(element) => {
-                  tabRefs.current[index] = element;
-                }}
-                className="note-tab"
-                id={tabId}
-                role="tab"
-                tabIndex={selected ? 0 : -1}
-                aria-selected={selected}
-                aria-controls="writing-panel"
-                draggable
-                onDragStart={(event) => {
-                  draggedNoteIdRef.current = note.id;
-                  event.dataTransfer.effectAllowed = "move";
-                  event.dataTransfer.setData("text/plain", note.id);
-                }}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = "move";
-                }}
-                onDrop={(event) => handleNoteDrop(event, note.id)}
-                onDragEnd={() => {
-                  draggedNoteIdRef.current = null;
-                }}
-                onClick={(event) =>
-                  selectNote(note.id, {
-                    focusEditor: event.detail > 0,
-                  })
-                }
-                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                className="note-row"
+                role="presentation"
                 key={note.id}
               >
-                {selected ? (
-                  <strong className="note-label">
-                    {displayTitle(note.title, text.unnamed)}
-                  </strong>
-                ) : (
-                  <span className="note-label">
-                    {displayTitle(note.title, text.unnamed)}
-                  </span>
-                )}
-                {note.pinned === true && (
-                  <small className="pin-mark">{text.pinnedMark}</small>
+                <div
+                  ref={(element) => {
+                    tabRefs.current[index] = element;
+                  }}
+                  className="note-tab"
+                  id={tabId}
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  aria-selected={selected}
+                  aria-controls="writing-panel"
+                  draggable={canWrite}
+                  onDragStart={(event) => {
+                    draggedNoteIdRef.current = note.id;
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", note.id);
+                  }}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(event) => handleNoteDrop(event, note.id)}
+                  onDragEnd={() => {
+                    draggedNoteIdRef.current = null;
+                  }}
+                  onClick={(event) =>
+                    selectNote(note.id, {
+                      focusEditor: event.detail > 0,
+                    })
+                  }
+                  onKeyDown={(event) => handleTabKeyDown(event, index)}
+                >
+                  {selected ? (
+                    <strong className="note-label">
+                      {displayTitle(note.title, text.unnamed)}
+                    </strong>
+                  ) : (
+                    <span className="note-label">
+                      {displayTitle(note.title, text.unnamed)}
+                    </span>
+                  )}
+                  {note.pinned === true && (
+                    <small className="pin-mark">{text.pinnedMark}</small>
+                  )}
+                </div>
+
+                {selected && (
+                  <div
+                    className="note-order-controls"
+                    role="group"
+                    aria-label={text.orderControls(
+                      displayTitle(note.title, text.unnamed),
+                    )}
+                  >
+                    <button
+                      type="button"
+                      aria-label={text.moveNoteUp(
+                        displayTitle(note.title, text.unnamed),
+                      )}
+                      title={text.moveUp}
+                      disabled={
+                        !canWrite || !canMoveNote(notes, note.id, -1)
+                      }
+                      onClick={() => moveActiveNote(-1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={text.moveNoteDown(
+                        displayTitle(note.title, text.unnamed),
+                      )}
+                      title={text.moveDown}
+                      disabled={
+                        !canWrite || !canMoveNote(notes, note.id, 1)
+                      }
+                      onClick={() => moveActiveNote(1)}
+                    >
+                      ↓
+                    </button>
+                  </div>
                 )}
               </div>
             );
@@ -932,11 +1264,12 @@ export default function Home() {
               key={activeNote.id}
               ref={editorRef}
               className="document-editor"
-              contentEditable="plaintext-only"
+              contentEditable={canWrite ? "plaintext-only" : false}
               suppressContentEditableWarning
               role="textbox"
               aria-label={text.editorLabel}
               aria-multiline="true"
+              aria-readonly={!canWrite}
               spellCheck="true"
               onInput={() => syncEditor()}
               onBlur={() => syncEditor(true)}
@@ -955,11 +1288,7 @@ export default function Home() {
 
         <footer className="workspace-footer">
           <span aria-live="polite">
-            {deletedNote
-              ? text.deleted(
-                  displayTitle(deletedNote.note.title, text.unnamed),
-                )
-              : feedback ?? saveMessage}
+            {deletedNote ? text.deleted : feedback ?? accessMessage}
           </span>
           {deletedNote && (
             <button type="button" onClick={undoDelete}>
@@ -972,6 +1301,7 @@ export default function Home() {
           </button>
           <button
             type="button"
+            disabled={!canWrite}
             onClick={() => removeNote(activeNote)}
           >
             {text.remove}
@@ -998,23 +1328,10 @@ export default function Home() {
               <button
                 type="button"
                 aria-pressed={activeNote.pinned === true}
+                disabled={!canWrite}
                 onClick={toggleActivePin}
               >
                 {activeNote.pinned === true ? text.unpin : text.pin}
-              </button>
-              <button
-                type="button"
-                disabled={!canMoveNote(notes, activeNote.id, -1)}
-                onClick={() => moveActiveNote(-1)}
-              >
-                {text.moveUp}
-              </button>
-              <button
-                type="button"
-                disabled={!canMoveNote(notes, activeNote.id, 1)}
-                onClick={() => moveActiveNote(1)}
-              >
-                {text.moveDown}
               </button>
             </div>
           </section>
@@ -1022,17 +1339,19 @@ export default function Home() {
           <section className="dialog-section">
             <p>{text.localData}</p>
             <div className="dialog-actions">
-              <button type="button" onClick={exportBackup}>
+              <button
+                type="button"
+                disabled={!canWrite}
+                onClick={exportBackup}
+              >
                 {text.exportBackup}
               </button>
               <button
                 type="button"
+                disabled={!canWrite}
                 onClick={() => backupInputRef.current?.click()}
               >
                 {text.restoreBackup}
-              </button>
-              <button type="button" onClick={openTrash}>
-                {text.trashCount(trash.length)}
               </button>
             </div>
           </section>
@@ -1042,63 +1361,10 @@ export default function Home() {
             type="file"
             accept="application/json,.json"
             aria-label={text.backupFileLabel}
+            disabled={!canWrite}
             onChange={handleBackupFile}
             hidden
           />
-        </form>
-      </dialog>
-
-      <dialog
-        ref={trashDialogRef}
-        className="trash-dialog"
-        aria-labelledby="trash-dialog-title"
-      >
-        <form method="dialog" className="dialog-layout">
-          <header className="dialog-header">
-            <strong id="trash-dialog-title">{text.trashTitle}</strong>
-            <button value="close">{text.close}</button>
-          </header>
-
-          {trash.length === 0 ? (
-            <p className="empty-trash">{text.trashEmpty}</p>
-          ) : (
-            <div className="trash-list">
-              {trash.map((entry) => (
-                <article className="trash-row" key={entry.id}>
-                  <div className="trash-copy">
-                    <span>{displayTitle(entry.note.title, text.unnamed)}</span>
-                    <small>
-                      {text.deletedDate(
-                        formatDeletedDate(entry.deletedAt, language),
-                      )}
-                    </small>
-                  </div>
-                  <div className="trash-actions">
-                    <button
-                      type="button"
-                      onClick={() => restoreTrashEntry(entry.id)}
-                    >
-                      {text.restore}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => permanentlyDeleteTrashEntry(entry.id)}
-                    >
-                      {text.deleteForever}
-                    </button>
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-
-          {trash.length > 0 && (
-            <div className="dialog-actions">
-              <button type="button" onClick={clearTrash}>
-                {text.clearTrash}
-              </button>
-            </div>
-          )}
         </form>
       </dialog>
     </main>
