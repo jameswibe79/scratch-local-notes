@@ -9,10 +9,11 @@ import {
   useRef,
   useState,
 } from "react";
-import type {
-  ClipboardEvent as ReactClipboardEvent,
-  KeyboardEvent as ReactKeyboardEvent,
-} from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  documentTextToFields,
+  fieldsToDocumentText,
+} from "./note-text.mjs";
 
 type Note = {
   id: string;
@@ -101,30 +102,6 @@ function noteTabId(id: string) {
   return `note-tab-${encodeURIComponent(id).replaceAll("%", "_")}`;
 }
 
-function notePreview(content: string) {
-  const firstContentLine = content
-    .split("\n")
-    .map((line) => line.trim())
-    .find(Boolean);
-  return firstContentLine || "空白文本";
-}
-
-function formatUpdatedAt(timestamp: number) {
-  if (!timestamp) return "刚刚";
-
-  const date = new Date(timestamp);
-  const now = new Date();
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate();
-
-  return new Intl.DateTimeFormat("zh-CN", sameDay
-    ? { hour: "2-digit", minute: "2-digit", hour12: false }
-    : { month: "numeric", day: "numeric" }
-  ).format(date);
-}
-
 function readEditorText(element: HTMLElement | null) {
   if (!element) return "";
   return (element.innerText ?? element.textContent ?? "").replace(/\r\n?/g, "\n");
@@ -141,35 +118,7 @@ function writeEditorText(element: HTMLElement | null, value: string) {
   element.replaceChildren(fragment);
 }
 
-function selectionOffsetsWithin(element: HTMLElement) {
-  const fallback = readEditorText(element).length;
-  const selection = window.getSelection();
-  if (!selection || selection.rangeCount === 0) {
-    return { start: fallback, end: fallback };
-  }
-
-  const range = selection.getRangeAt(0);
-  if (
-    !element.contains(range.startContainer) ||
-    !element.contains(range.endContainer)
-  ) {
-    return { start: fallback, end: fallback };
-  }
-
-  const beforeStart = document.createRange();
-  beforeStart.selectNodeContents(element);
-  beforeStart.setEnd(range.startContainer, range.startOffset);
-  const beforeEnd = document.createRange();
-  beforeEnd.selectNodeContents(element);
-  beforeEnd.setEnd(range.endContainer, range.endOffset);
-
-  return {
-    start: beforeStart.toString().length,
-    end: beforeEnd.toString().length,
-  };
-}
-
-function focusEditor(element: HTMLElement | null, atStart = false) {
+function focusEditor(element: HTMLElement | null) {
   if (!element) return;
   element.focus();
 
@@ -177,7 +126,7 @@ function focusEditor(element: HTMLElement | null, atStart = false) {
   if (!selection) return;
   const range = document.createRange();
   range.selectNodeContents(element);
-  range.collapse(atStart);
+  range.collapse(false);
   selection.removeAllRanges();
   selection.addRange(range);
 }
@@ -190,11 +139,10 @@ export default function Home() {
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const titleEditorRef = useRef<HTMLHeadingElement>(null);
-  const bodyEditorRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<HTMLElement>(null);
   const editorNoteIdRef = useRef<string | null>(null);
   const composingRef = useRef(false);
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const tabRefs = useRef<Array<HTMLDivElement | null>>([]);
   const notesRef = useRef(notes);
   const activeIdRef = useRef(activeId);
   const readyRef = useRef(false);
@@ -268,13 +216,9 @@ export default function Home() {
     }, duration);
   }, []);
 
-  const focusWritingArea = useCallback((preferTitle = false) => {
+  const focusWritingArea = useCallback(() => {
     window.setTimeout(() => {
-      if (preferTitle || !readEditorText(titleEditorRef.current).trim()) {
-        focusEditor(titleEditorRef.current);
-        return;
-      }
-      focusEditor(bodyEditorRef.current);
+      focusEditor(editorRef.current);
     }, 0);
   }, []);
 
@@ -288,7 +232,7 @@ export default function Home() {
         applyState(notesRef.current, id);
       }
       if (options.focusEditor) {
-        focusWritingArea(false);
+        focusWritingArea();
       }
     },
     [applyState, focusWritingArea, persistNow],
@@ -298,7 +242,7 @@ export default function Home() {
     persistNow();
     const note = makeNote();
     applyState([...notesRef.current, note], note.id);
-    focusWritingArea(true);
+    focusWritingArea();
   }, [applyState, focusWritingArea, persistNow]);
 
   const updateActiveNote = useCallback(
@@ -375,7 +319,7 @@ export default function Home() {
       deleteTimerRef.current = null;
     }
     showFeedback("已恢复文本");
-    focusWritingArea(false);
+    focusWritingArea();
   }, [applyState, focusWritingArea, showFeedback, updateDeletedNote]);
 
   const copyCurrentNote = useCallback(async () => {
@@ -383,9 +327,7 @@ export default function Home() {
       (item) => item.id === activeIdRef.current,
     );
     if (!note) return;
-    const value = note.title
-      ? `${note.title}${note.content ? `\n${note.content}` : ""}`
-      : note.content;
+    const value = fieldsToDocumentText(note);
 
     try {
       if (navigator.clipboard?.writeText) {
@@ -427,10 +369,9 @@ export default function Home() {
 
   useEffect(() => {
     if (!ready || editorNoteIdRef.current === activeNote.id) return;
-    writeEditorText(titleEditorRef.current, activeNote.title);
-    writeEditorText(bodyEditorRef.current, activeNote.content);
+    writeEditorText(editorRef.current, fieldsToDocumentText(activeNote));
     editorNoteIdRef.current = activeNote.id;
-  }, [activeNote.content, activeNote.id, activeNote.title, ready]);
+  }, [activeNote, ready]);
 
   useEffect(() => {
     const flushWhenLeaving = () => persistNow();
@@ -514,9 +455,15 @@ export default function Home() {
   }, []);
 
   const handleTabKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
+    event: ReactKeyboardEvent<HTMLDivElement>,
     index: number,
   ) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectNote(notes[index].id, { focusEditor: true });
+      return;
+    }
+
     let nextIndex: number | null = null;
     if (event.key === "ArrowDown") nextIndex = (index + 1) % notes.length;
     if (event.key === "ArrowUp") {
@@ -533,129 +480,37 @@ export default function Home() {
     window.setTimeout(() => tabRefs.current[nextIndex]?.focus(), 0);
   };
 
-  const syncEditors = useCallback(() => {
-    if (composingRef.current) return;
-
-    const rawTitle = readEditorText(titleEditorRef.current);
-    const title = rawTitle.replace(/\n+/g, " ");
-    const content = readEditorText(bodyEditorRef.current);
-    if (title !== rawTitle) {
-      writeEditorText(titleEditorRef.current, title);
-      focusEditor(titleEditorRef.current);
-    }
-    updateActiveNote({ title, content });
-  }, [updateActiveNote]);
-
-  const handleTitleKeyDown = (event: ReactKeyboardEvent<HTMLHeadingElement>) => {
-    if (event.nativeEvent.isComposing || composingRef.current) return;
-    if (event.key === "Enter") {
-      event.preventDefault();
-      focusEditor(bodyEditorRef.current, true);
-    }
-    const selection = selectionOffsetsWithin(event.currentTarget);
-    if (event.key === "ArrowDown" && selection.end === readEditorText(event.currentTarget).length) {
-      event.preventDefault();
-      focusEditor(bodyEditorRef.current, true);
-    }
-  };
-
-  const handleBodyKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.nativeEvent.isComposing || composingRef.current) return;
-    const selection = selectionOffsetsWithin(event.currentTarget);
-    if (
-      (event.key === "Backspace" || event.key === "ArrowUp") &&
-      selection.start === 0 &&
-      selection.end === 0
-    ) {
-      event.preventDefault();
-      focusEditor(titleEditorRef.current);
-    }
-  };
-
-  const splitPastedText = (text: string) => {
-    const normalized = text.replace(/\r\n?/g, "\n");
-    const lines = normalized.split("\n");
-    const titleIndex = lines.findIndex((line) => line.trim().length > 0);
-    if (titleIndex < 0) return { title: "", body: normalized };
-    return {
-      title: lines[titleIndex],
-      body: [...lines.slice(0, titleIndex), ...lines.slice(titleIndex + 1)].join(
-        "\n",
-      ),
-    };
-  };
-
-  const handleTitlePaste = (event: ReactClipboardEvent<HTMLHeadingElement>) => {
-    const text = event.clipboardData.getData("text/plain");
-    if (!text.includes("\n") && !text.includes("\r")) return;
-
-    event.preventDefault();
-    const currentTitle = readEditorText(event.currentTarget).replace(/\n+/g, " ");
-    const currentBody = readEditorText(bodyEditorRef.current);
-    const { start, end } = selectionOffsetsWithin(event.currentTarget);
-    const pasted = splitPastedText(text);
-    const nextTitle =
-      currentTitle.slice(0, start) +
-      pasted.title +
-      currentTitle.slice(end);
-    const nextBody = pasted.body
-      ? `${pasted.body}${currentBody ? `\n${currentBody}` : ""}`
-      : currentBody;
-
-    writeEditorText(titleEditorRef.current, nextTitle);
-    writeEditorText(bodyEditorRef.current, nextBody);
-    updateActiveNote({ title: nextTitle, content: nextBody });
-    if (pasted.body) {
-      showFeedback("第一行已作为标题，其余内容已放入正文");
-      window.setTimeout(() => focusEditor(bodyEditorRef.current), 0);
-    } else {
-      window.setTimeout(() => focusEditor(titleEditorRef.current), 0);
-    }
-  };
-
-  const handleBodyPaste = (event: ReactClipboardEvent<HTMLDivElement>) => {
-    const currentTitle = readEditorText(titleEditorRef.current);
-    const currentBody = readEditorText(bodyEditorRef.current);
-    if (currentTitle || currentBody) return;
-    const text = event.clipboardData.getData("text/plain");
-    if (!text) {
-      showFeedback("暂存目前只保存文字");
-      return;
-    }
-
-    event.preventDefault();
-    const pasted = splitPastedText(text);
-    writeEditorText(titleEditorRef.current, pasted.title);
-    writeEditorText(bodyEditorRef.current, pasted.body);
-    updateActiveNote({ title: pasted.title, content: pasted.body });
-    showFeedback("第一行已作为标题");
-    window.setTimeout(() => focusEditor(bodyEditorRef.current), 0);
-  };
+  const syncEditor = useCallback(
+    (force = false) => {
+      if (composingRef.current && !force) return;
+      updateActiveNote(documentTextToFields(readEditorText(editorRef.current)));
+    },
+    [updateActiveNote],
+  );
 
   const saveMessage = {
-    loading: "正在读取本机内容…",
-    dirty: "正在保存…",
-    saved: "已保存到本机",
-    error: "未能保存到本机，请复制内容后检查浏览器设置",
+    loading: "读取中…",
+    dirty: "保存中…",
+    saved: "本机",
+    error: "无法保存，请先复制内容",
   }[saveState];
-  const characterCount = `${activeNote.title}${activeNote.content}`.replace(
-    /\s/g,
-    "",
-  ).length;
+  const characterCount = fieldsToDocumentText(activeNote).replace(/\s/g, "").length;
   return (
     <main className="app-shell" aria-busy={!ready}>
       <aside id="notes-sidebar" className="sidebar" aria-label="文本列表">
-        <div className="sidebar-header">
-          <div className="sidebar-heading">
-            <div>
-              <h2>暂存</h2>
-              <p>{notes.length} 篇文本</p>
-            </div>
-          </div>
-          <button type="button" onClick={addNote}>
-            新建文本
+        <header className="sidebar-header">
+          <strong>暂存</strong>
+          <small aria-label={`${notes.length} 篇文本`}>{notes.length}</small>
+          <button
+            type="button"
+            className="new-note-button"
+            aria-label="新建文本"
+            title="新建文本"
+            onClick={addNote}
+          >
+            ＋
           </button>
-        </div>
+        </header>
 
         <div
           className="note-list"
@@ -668,100 +523,67 @@ export default function Home() {
             const tabId = noteTabId(note.id);
 
             return (
-              <div className="note-row" role="presentation" key={note.id}>
-                <button
-                  ref={(element) => {
-                    tabRefs.current[index] = element;
-                  }}
-                  type="button"
-                  className="note-tab"
-                  id={tabId}
-                  role="tab"
-                  tabIndex={selected ? 0 : -1}
-                  aria-selected={selected}
-                  aria-controls="writing-panel"
-                  onClick={(event) =>
-                    selectNote(note.id, {
-                      focusEditor: event.detail > 0,
-                    })
-                  }
-                  onKeyDown={(event) => handleTabKeyDown(event, index)}
-                >
-                  <span aria-hidden="true">{selected ? "当前" : ""}</span>
-                  <span className="note-copy">
-                    <strong>{displayTitle(note.title)}</strong>
-                    <span>{notePreview(note.content)}</span>
-                  </span>
-                  <span>{formatUpdatedAt(note.updatedAt)}</span>
-                </button>
+              <div
+                ref={(element) => {
+                  tabRefs.current[index] = element;
+                }}
+                className="note-tab"
+                id={tabId}
+                role="tab"
+                tabIndex={selected ? 0 : -1}
+                aria-selected={selected}
+                aria-controls="writing-panel"
+                onClick={(event) =>
+                  selectNote(note.id, {
+                    focusEditor: event.detail > 0,
+                  })
+                }
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                key={note.id}
+              >
+                {selected ? (
+                  <strong className="note-label">{displayTitle(note.title)}</strong>
+                ) : (
+                  <span className="note-label">{displayTitle(note.title)}</span>
+                )}
               </div>
             );
           })}
         </div>
 
-        <p className="local-note">所有内容只保存在这个浏览器中</p>
+        <small className="local-note">仅保存在此浏览器</small>
       </aside>
 
       <section className="workspace">
-        <div className="writing-area">
+        <div
+          className="writing-area"
+          role="tabpanel"
+          id="writing-panel"
+          aria-labelledby={noteTabId(activeNote.id)}
+        >
           {ready ? (
             <article
               key={activeNote.id}
-              className="writing-page"
-              role="tabpanel"
-              id="writing-panel"
-              aria-labelledby={noteTabId(activeNote.id)}
-            >
-              <h1
-                ref={titleEditorRef}
-                className="title-line"
-                contentEditable="plaintext-only"
-                suppressContentEditableWarning
-                role="textbox"
-                aria-label="第一行（标题）"
-                aria-multiline="false"
-                onInput={syncEditors}
-                onCompositionStart={() => {
-                  composingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  composingRef.current = false;
-                  syncEditors();
-                }}
-                onBeforeInput={(event) => {
-                  const inputType = (event.nativeEvent as InputEvent).inputType;
-                  if (inputType === "insertParagraph" || inputType === "insertLineBreak") {
-                    event.preventDefault();
-                    focusEditor(bodyEditorRef.current, true);
-                  }
-                }}
-                onKeyDown={handleTitleKeyDown}
-                onPaste={handleTitlePaste}
-              />
-
-              <div
-                ref={bodyEditorRef}
-                className="body-text"
-                contentEditable="plaintext-only"
-                suppressContentEditableWarning
-                role="textbox"
-                aria-label="正文"
-                aria-multiline="true"
-                spellCheck="true"
-                onInput={syncEditors}
-                onCompositionStart={() => {
-                  composingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  composingRef.current = false;
-                  syncEditors();
-                }}
-                onKeyDown={handleBodyKeyDown}
-                onPaste={handleBodyPaste}
-              />
-            </article>
+              ref={editorRef}
+              className="document-editor"
+              contentEditable="plaintext-only"
+              suppressContentEditableWarning
+              role="textbox"
+              aria-label="文本内容，第一行会作为标签标题"
+              aria-multiline="true"
+              spellCheck="true"
+              onInput={() => syncEditor()}
+              onBlur={() => syncEditor(true)}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                syncEditor();
+              }}
+            />
           ) : (
-            <p>正在读取本机内容…</p>
+            <p>读取中…</p>
           )}
         </div>
 
@@ -778,13 +600,13 @@ export default function Home() {
           )}
           <span>{characterCount} 字</span>
           <button type="button" onClick={copyCurrentNote}>
-            复制全文
+            复制
           </button>
           <button
             type="button"
             onClick={() => removeNote(activeNote)}
           >
-            删除当前
+            删除
           </button>
         </footer>
       </section>
