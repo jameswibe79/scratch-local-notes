@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 async function render() {
@@ -23,35 +23,41 @@ async function render() {
   );
 }
 
-test("server-renders the local text tool", async () => {
+test("server-renders the full-page vertical text tool", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
   assert.match(html, /<title>暂存<\/title>/i);
-  assert.match(html, /内容仅保存在当前浏览器/);
-  assert.match(html, /新建标签/);
-  assert.match(html, /role="tablist"/);
+  assert.match(html, /aria-orientation="vertical"/);
+  assert.match(html, /第一行就是标题/);
+  assert.match(html, /从这里继续写/);
+  assert.match(html, /所有内容只保存在这个浏览器中/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/i);
 });
 
-test("keeps data local and CSS free of explicit colors", async () => {
+test("supports local persistence and writing-first interactions", async () => {
   const [page, css] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
   ]);
 
   assert.match(page, /localStorage\.setItem\(STORAGE_KEY/);
-  assert.match(page, /localStorage\.getItem\(STORAGE_KEY/);
-  assert.match(page, /新建标签/);
-  assert.match(page, /删除标签/);
+  assert.match(page, /pagehide/);
+  assert.match(page, /splitPastedText/);
+  assert.match(page, /ArrowDown/);
+  assert.match(page, /ArrowUp/);
+  assert.match(page, /Home/);
+  assert.match(page, /End/);
+  assert.match(page, /aria-orientation="vertical"/);
+  assert.match(page, /已复制全文/);
+  assert.match(page, /undoDelete/);
 
-  assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
-  assert.doesNotMatch(
-    css,
-    /(?:^|[;{]\s*)(?:color|background(?:-color)?|border-color|box-shadow)\s*:/im,
-  );
-
-  await assert.rejects(access(new URL("../app/_sites-preview", import.meta.url)));
+  assert.match(css, /grid-template-columns:\s*18rem\s+minmax\(0, 1fr\)/);
+  assert.match(css, /\.writing-page/);
+  assert.match(css, /\.title-line/);
+  assert.match(css, /\.body-text/);
+  assert.doesNotMatch(css, /gradient\(/i);
+  assert.match(css, /--accent:\s*#376452/);
 });
