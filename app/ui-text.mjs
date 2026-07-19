@@ -2,8 +2,9 @@ export function getInterfaceLanguage(languages) {
   const preferences = Array.isArray(languages) ? languages : [languages];
   for (const preference of preferences) {
     const language = String(preference ?? "").toLowerCase();
+    if (!language) continue;
     if (language.startsWith("zh")) return "zh";
-    if (language.startsWith("en")) return "en";
+    return "en";
   }
   return "en";
 }
@@ -73,6 +74,8 @@ export const UI_TEXT = {
     orderControls: (title) => `调整“${title}”的顺序`,
     moveNoteUp: (title) => `上移“${title}”`,
     moveNoteDown: (title) => `下移“${title}”`,
+    pinWithTripleClick: "三击置顶（键盘：Shift+Enter）",
+    unpinWithTripleClick: "三击取消置顶（键盘：Shift+Enter）",
   },
   en: {
     appName: "Scratch",
@@ -134,5 +137,7 @@ export const UI_TEXT = {
     orderControls: (title) => `Reorder “${title}”`,
     moveNoteUp: (title) => `Move “${title}” up`,
     moveNoteDown: (title) => `Move “${title}” down`,
+    pinWithTripleClick: "Triple-click to pin (keyboard: Shift+Enter)",
+    unpinWithTripleClick: "Triple-click to unpin (keyboard: Shift+Enter)",
   },
 };

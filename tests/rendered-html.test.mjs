@@ -48,9 +48,10 @@ test("server-renders the full-page vertical text tool", async () => {
 
   const html = await response.text();
   assert.match(html, /<title>暂存<\/title>/i);
+  assert.match(html, /<html lang="en"/i);
   assert.match(html, /aria-orientation="vertical"/);
-  assert.match(html, /读取中/);
-  assert.match(html, /仅保存在此浏览器/);
+  assert.match(html, /Loading/);
+  assert.match(html, /Saved only in this browser/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/i);
 });
 
@@ -233,7 +234,8 @@ test("chooses the interface language from system language preferences", () => {
   assert.equal(getInterfaceLanguage("zh-CN"), "zh");
   assert.equal(getInterfaceLanguage(["zh-Hant", "en-US"]), "zh");
   assert.equal(getInterfaceLanguage(["en-US", "zh-CN"]), "en");
-  assert.equal(getInterfaceLanguage(["ja-JP", "zh-CN"]), "zh");
+  assert.equal(getInterfaceLanguage(["ja-JP", "zh-CN"]), "en");
+  assert.equal(getInterfaceLanguage(["", "zh-CN"]), "zh");
   assert.equal(getInterfaceLanguage(["ja-JP"]), "en");
   assert.equal(getInterfaceLanguage([]), "en");
   assert.deepEqual(Object.keys(UI_TEXT.zh).sort(), Object.keys(UI_TEXT.en).sort());
@@ -300,12 +302,17 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /draggable/);
   assert.match(page, /onDrop=/);
   assert.match(page, /setNotePinned/);
+  assert.match(page, /event\.detail === 3/);
+  assert.match(page, /aria-keyshortcuts="Shift\+Enter"/);
+  assert.match(page, /toggleNotePin\(note\.id\)/);
   assert.match(page, /moveNote/);
   assert.match(page, /className="note-order-controls"/);
   assert.match(page, />\s*↑\s*</);
   assert.match(page, />\s*↓\s*</);
   assert.match(page, /document\.documentElement\.lang/);
   assert.match(page, /document\.title/);
+  assert.match(page, /Intl\.DateTimeFormat\(\)\.resolvedOptions\(\)\.locale/);
+  assert.doesNotMatch(page, /navigator\.languages\?\.length/);
   assert.doesNotMatch(page, /\bfetch\s*\(|XMLHttpRequest|WebSocket/);
 
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
@@ -313,7 +320,8 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(css, /\.note-order-controls/);
   assert.doesNotMatch(css, /\.title-line|\.body-text|\.writing-page/);
   assert.match(css, /\.sidebar\s*\{[^}]*font-size:\s*0\.8125rem/s);
-  assert.match(css, /\.document-editor\s*\{[^}]*font-size:\s*0\.9375rem/s);
+  assert.match(css, /\.document-editor\s*\{[^}]*font-size:\s*0\.875rem/s);
+  assert.match(css, /\.document-editor\s*\{[^}]*text-align:\s*justify/s);
 
   const layoutProperties = new Set([
     "align-items",
@@ -347,7 +355,10 @@ test("supports local persistence and writing-first interactions", async () => {
     "padding",
     "padding-bottom",
     "padding-inline",
+    "pointer-events",
+    "text-align",
     "text-overflow",
+    "user-select",
     "white-space",
     "width",
   ]);

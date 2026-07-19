@@ -134,7 +134,7 @@ function focusEditor(element: HTMLElement | null) {
 }
 
 export default function Home() {
-  const [language, setLanguage] = useState<"zh" | "en">("zh");
+  const [language, setLanguage] = useState<"zh" | "en">("en");
   const text = UI_TEXT[language];
   const [notes, setNotes] = useState<Note[]>([firstNote]);
   const [activeId, setActiveId] = useState(firstNote.id);
@@ -528,11 +528,9 @@ export default function Home() {
     ],
   );
 
-  const toggleActivePin = useCallback(() => {
+  const toggleNotePin = useCallback((noteId: string) => {
     if (!writeAccessRef.current) return;
-    const current = notesRef.current.find(
-      (note) => note.id === activeIdRef.current,
-    );
+    const current = notesRef.current.find((note) => note.id === noteId);
     if (!current) return;
     const pinned = current.pinned !== true;
     applyState(
@@ -647,8 +645,14 @@ export default function Home() {
 
   useEffect(() => {
     const applySystemLanguage = () => {
+      let systemLocale = "";
+      try {
+        systemLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+      } catch {
+        systemLocale = navigator.language;
+      }
       const nextLanguage = getInterfaceLanguage(
-        navigator.languages?.length ? navigator.languages : navigator.language,
+        systemLocale || navigator.language || navigator.languages?.[0],
       ) as "zh" | "en";
       textRef.current = UI_TEXT[nextLanguage];
       setLanguage(nextLanguage);
@@ -1056,6 +1060,16 @@ export default function Home() {
   ) => {
     if (
       writeAccessRef.current &&
+      event.shiftKey &&
+      event.key === "Enter"
+    ) {
+      event.preventDefault();
+      toggleNotePin(notes[index].id);
+      return;
+    }
+
+    if (
+      writeAccessRef.current &&
       event.altKey &&
       (event.key === "ArrowUp" || event.key === "ArrowDown")
     ) {
@@ -1173,7 +1187,16 @@ export default function Home() {
                   tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
                   aria-controls="writing-panel"
+                  aria-keyshortcuts="Shift+Enter"
+                  title={
+                    note.pinned === true
+                      ? text.unpinWithTripleClick
+                      : text.pinWithTripleClick
+                  }
                   draggable={canWrite}
+                  onMouseDown={(event) => {
+                    if (event.detail > 1) event.preventDefault();
+                  }}
                   onDragStart={(event) => {
                     draggedNoteIdRef.current = note.id;
                     event.dataTransfer.effectAllowed = "move";
@@ -1187,11 +1210,17 @@ export default function Home() {
                   onDragEnd={() => {
                     draggedNoteIdRef.current = null;
                   }}
-                  onClick={(event) =>
-                    selectNote(note.id, {
-                      focusEditor: event.detail > 0,
-                    })
-                  }
+                  onClick={(event) => {
+                    if (event.detail === 1) {
+                      selectNote(note.id, { focusEditor: true });
+                      return;
+                    }
+                    if (event.detail === 3) {
+                      event.preventDefault();
+                      selectNote(note.id);
+                      toggleNotePin(note.id);
+                    }
+                  }}
                   onKeyDown={(event) => handleTabKeyDown(event, index)}
                 >
                   {selected ? (
@@ -1329,7 +1358,7 @@ export default function Home() {
                 type="button"
                 aria-pressed={activeNote.pinned === true}
                 disabled={!canWrite}
-                onClick={toggleActivePin}
+                onClick={() => toggleNotePin(activeNote.id)}
               >
                 {activeNote.pinned === true ? text.unpin : text.pin}
               </button>

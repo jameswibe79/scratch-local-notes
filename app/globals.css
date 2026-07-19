@@ -75,7 +75,7 @@ button[disabled] {
 .note-row {
   min-width: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) 3.5rem;
   align-items: center;
 }
 
@@ -88,6 +88,7 @@ button[disabled] {
   align-items: center;
   gap: 0.25rem;
   overflow: hidden;
+  user-select: none;
 }
 
 .note-row + .note-row {
@@ -113,10 +114,12 @@ button[disabled] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  pointer-events: none;
 }
 
 .pin-mark {
   flex: 0 0 auto;
+  pointer-events: none;
 }
 
 .local-note {
@@ -150,8 +153,9 @@ button[disabled] {
   outline: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font-size: 0.9375rem;
+  font-size: 0.875rem;
   line-height: 1.7;
+  text-align: justify;
 }
 
 .workspace-footer {
@@ -246,7 +250,7 @@ dialog {
 
   .document-editor {
     padding: 1rem 0.75rem 3rem;
-    font-size: 0.9375rem;
+    font-size: 0.875rem;
     line-height: 1.65;
   }
 
