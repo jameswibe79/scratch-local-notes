@@ -125,20 +125,75 @@ function formatUpdatedAt(timestamp: number) {
   ).format(date);
 }
 
+function readEditorText(element: HTMLElement | null) {
+  if (!element) return "";
+  return (element.innerText ?? element.textContent ?? "").replace(/\r\n?/g, "\n");
+}
+
+function writeEditorText(element: HTMLElement | null, value: string) {
+  if (!element) return;
+
+  const fragment = document.createDocumentFragment();
+  value.split("\n").forEach((line, index) => {
+    if (index > 0) fragment.append(document.createElement("br"));
+    if (line) fragment.append(document.createTextNode(line));
+  });
+  element.replaceChildren(fragment);
+}
+
+function selectionOffsetsWithin(element: HTMLElement) {
+  const fallback = readEditorText(element).length;
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) {
+    return { start: fallback, end: fallback };
+  }
+
+  const range = selection.getRangeAt(0);
+  if (
+    !element.contains(range.startContainer) ||
+    !element.contains(range.endContainer)
+  ) {
+    return { start: fallback, end: fallback };
+  }
+
+  const beforeStart = document.createRange();
+  beforeStart.selectNodeContents(element);
+  beforeStart.setEnd(range.startContainer, range.startOffset);
+  const beforeEnd = document.createRange();
+  beforeEnd.selectNodeContents(element);
+  beforeEnd.setEnd(range.endContainer, range.endOffset);
+
+  return {
+    start: beforeStart.toString().length,
+    end: beforeEnd.toString().length,
+  };
+}
+
+function focusEditor(element: HTMLElement | null, atStart = false) {
+  if (!element) return;
+  element.focus();
+
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  range.collapse(atStart);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 export default function Home() {
   const [notes, setNotes] = useState<Note[]>([firstNote]);
   const [activeId, setActiveId] = useState(firstNote.id);
   const [ready, setReady] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("loading");
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [isMobile, setIsMobile] = useState(false);
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const titleInputRef = useRef<HTMLInputElement>(null);
-  const bodyInputRef = useRef<HTMLTextAreaElement>(null);
-  const menuButtonRef = useRef<HTMLButtonElement>(null);
-  const sidebarRef = useRef<HTMLElement>(null);
+  const titleEditorRef = useRef<HTMLHeadingElement>(null);
+  const bodyEditorRef = useRef<HTMLDivElement>(null);
+  const editorNoteIdRef = useRef<string | null>(null);
+  const composingRef = useRef(false);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const notesRef = useRef(notes);
   const activeIdRef = useRef(activeId);
@@ -153,11 +208,6 @@ export default function Home() {
     () => notes.find((note) => note.id === activeId) ?? notes[0],
     [activeId, notes],
   );
-  const activeIndex = Math.max(
-    0,
-    notes.findIndex((note) => note.id === activeNote.id),
-  );
-
   const persistNow = useCallback(() => {
     if (!readyRef.current) return false;
     if (saveTimerRef.current !== null) {
@@ -220,26 +270,22 @@ export default function Home() {
 
   const focusWritingArea = useCallback((preferTitle = false) => {
     window.setTimeout(() => {
-      if (preferTitle || !titleInputRef.current?.value.trim()) {
-        titleInputRef.current?.focus();
-        titleInputRef.current?.select();
+      if (preferTitle || !readEditorText(titleEditorRef.current).trim()) {
+        focusEditor(titleEditorRef.current);
         return;
       }
-      bodyInputRef.current?.focus();
+      focusEditor(bodyEditorRef.current);
     }, 0);
   }, []);
 
   const selectNote = useCallback(
     (
       id: string,
-      options: { closeSidebar?: boolean; focusEditor?: boolean } = {},
+      options: { focusEditor?: boolean } = {},
     ) => {
       if (id !== activeIdRef.current) {
         persistNow();
         applyState(notesRef.current, id);
-      }
-      if (options.closeSidebar) {
-        setSidebarOpen(false);
       }
       if (options.focusEditor) {
         focusWritingArea(false);
@@ -252,7 +298,6 @@ export default function Home() {
     persistNow();
     const note = makeNote();
     applyState([...notesRef.current, note], note.id);
-    setSidebarOpen(false);
     focusWritingArea(true);
   }, [applyState, focusWritingArea, persistNow]);
 
@@ -306,13 +351,9 @@ export default function Home() {
       const selectedIndex = nextNotes.findIndex(
         (item) => item.id === nextActiveId,
       );
-      if (isMobile) {
-        focusWritingArea(false);
-      } else {
-        window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
-      }
+      window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
     },
-    [applyState, focusWritingArea, isMobile, updateDeletedNote],
+    [applyState, updateDeletedNote],
   );
 
   const undoDelete = useCallback(() => {
@@ -354,7 +395,7 @@ export default function Home() {
         temporary.value = value;
         temporary.setAttribute("readonly", "");
         temporary.style.position = "fixed";
-        temporary.style.opacity = "0";
+        temporary.style.left = "-9999px";
         document.body.appendChild(temporary);
         temporary.select();
         const copied = document.execCommand("copy");
@@ -366,17 +407,6 @@ export default function Home() {
       showFeedback("复制失败，请手动选择文字");
     }
   }, [showFeedback]);
-
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 45rem)");
-    const updateViewport = () => {
-      setIsMobile(query.matches);
-      if (!query.matches) setSidebarOpen(false);
-    };
-    updateViewport();
-    query.addEventListener("change", updateViewport);
-    return () => query.removeEventListener("change", updateViewport);
-  }, []);
 
   useEffect(() => {
     try {
@@ -394,6 +424,13 @@ export default function Home() {
     readyRef.current = true;
     setReady(true);
   }, []);
+
+  useEffect(() => {
+    if (!ready || editorNoteIdRef.current === activeNote.id) return;
+    writeEditorText(titleEditorRef.current, activeNote.title);
+    writeEditorText(bodyEditorRef.current, activeNote.content);
+    editorNoteIdRef.current = activeNote.id;
+  }, [activeNote.content, activeNote.id, activeNote.title, ready]);
 
   useEffect(() => {
     const flushWhenLeaving = () => persistNow();
@@ -446,15 +483,11 @@ export default function Home() {
         event.preventDefault();
         undoDelete();
       }
-      if (event.key === "Escape" && sidebarOpen) {
-        setSidebarOpen(false);
-        menuButtonRef.current?.focus();
-      }
     };
 
     window.addEventListener("keydown", handleGlobalKeys);
     return () => window.removeEventListener("keydown", handleGlobalKeys);
-  }, [addNote, persistNow, showFeedback, sidebarOpen, undoDelete]);
+  }, [addNote, persistNow, showFeedback, undoDelete]);
 
   useEffect(() => {
     return () => {
@@ -500,34 +533,42 @@ export default function Home() {
     window.setTimeout(() => tabRefs.current[nextIndex]?.focus(), 0);
   };
 
-  const handleTitleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return;
+  const syncEditors = useCallback(() => {
+    if (composingRef.current) return;
+
+    const rawTitle = readEditorText(titleEditorRef.current);
+    const title = rawTitle.replace(/\n+/g, " ");
+    const content = readEditorText(bodyEditorRef.current);
+    if (title !== rawTitle) {
+      writeEditorText(titleEditorRef.current, title);
+      focusEditor(titleEditorRef.current);
+    }
+    updateActiveNote({ title, content });
+  }, [updateActiveNote]);
+
+  const handleTitleKeyDown = (event: ReactKeyboardEvent<HTMLHeadingElement>) => {
+    if (event.nativeEvent.isComposing || composingRef.current) return;
     if (event.key === "Enter") {
       event.preventDefault();
-      bodyInputRef.current?.focus();
-      bodyInputRef.current?.setSelectionRange(0, 0);
+      focusEditor(bodyEditorRef.current, true);
     }
-    if (
-      event.key === "ArrowDown" &&
-      event.currentTarget.selectionStart === event.currentTarget.value.length
-    ) {
+    const selection = selectionOffsetsWithin(event.currentTarget);
+    if (event.key === "ArrowDown" && selection.end === readEditorText(event.currentTarget).length) {
       event.preventDefault();
-      bodyInputRef.current?.focus();
-      bodyInputRef.current?.setSelectionRange(0, 0);
+      focusEditor(bodyEditorRef.current, true);
     }
   };
 
-  const handleBodyKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return;
+  const handleBodyKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing || composingRef.current) return;
+    const selection = selectionOffsetsWithin(event.currentTarget);
     if (
       (event.key === "Backspace" || event.key === "ArrowUp") &&
-      event.currentTarget.selectionStart === 0 &&
-      event.currentTarget.selectionEnd === 0
+      selection.start === 0 &&
+      selection.end === 0
     ) {
       event.preventDefault();
-      titleInputRef.current?.focus();
-      const length = titleInputRef.current?.value.length ?? 0;
-      titleInputRef.current?.setSelectionRange(length, length);
+      focusEditor(titleEditorRef.current);
     }
   };
 
@@ -544,44 +585,38 @@ export default function Home() {
     };
   };
 
-  const handleTitlePaste = (event: ReactClipboardEvent<HTMLInputElement>) => {
+  const handleTitlePaste = (event: ReactClipboardEvent<HTMLHeadingElement>) => {
     const text = event.clipboardData.getData("text/plain");
     if (!text.includes("\n") && !text.includes("\r")) return;
 
     event.preventDefault();
-    const input = event.currentTarget;
-    const start = input.selectionStart ?? activeNote.title.length;
-    const end = input.selectionEnd ?? start;
+    const currentTitle = readEditorText(event.currentTarget).replace(/\n+/g, " ");
+    const currentBody = readEditorText(bodyEditorRef.current);
+    const { start, end } = selectionOffsetsWithin(event.currentTarget);
     const pasted = splitPastedText(text);
     const nextTitle =
-      activeNote.title.slice(0, start) +
+      currentTitle.slice(0, start) +
       pasted.title +
-      activeNote.title.slice(end);
+      currentTitle.slice(end);
     const nextBody = pasted.body
-      ? `${pasted.body}${activeNote.content ? `\n${activeNote.content}` : ""}`
-      : activeNote.content;
+      ? `${pasted.body}${currentBody ? `\n${currentBody}` : ""}`
+      : currentBody;
 
+    writeEditorText(titleEditorRef.current, nextTitle);
+    writeEditorText(bodyEditorRef.current, nextBody);
     updateActiveNote({ title: nextTitle, content: nextBody });
     if (pasted.body) {
       showFeedback("第一行已作为标题，其余内容已放入正文");
-      window.setTimeout(() => {
-        bodyInputRef.current?.focus();
-        bodyInputRef.current?.setSelectionRange(
-          pasted.body.length,
-          pasted.body.length,
-        );
-      }, 0);
+      window.setTimeout(() => focusEditor(bodyEditorRef.current), 0);
     } else {
-      window.setTimeout(() => {
-        const caret = start + pasted.title.length;
-        titleInputRef.current?.focus();
-        titleInputRef.current?.setSelectionRange(caret, caret);
-      }, 0);
+      window.setTimeout(() => focusEditor(titleEditorRef.current), 0);
     }
   };
 
-  const handleBodyPaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
-    if (activeNote.title || activeNote.content) return;
+  const handleBodyPaste = (event: ReactClipboardEvent<HTMLDivElement>) => {
+    const currentTitle = readEditorText(titleEditorRef.current);
+    const currentBody = readEditorText(bodyEditorRef.current);
+    if (currentTitle || currentBody) return;
     const text = event.clipboardData.getData("text/plain");
     if (!text) {
       showFeedback("暂存目前只保存文字");
@@ -590,12 +625,11 @@ export default function Home() {
 
     event.preventDefault();
     const pasted = splitPastedText(text);
+    writeEditorText(titleEditorRef.current, pasted.title);
+    writeEditorText(bodyEditorRef.current, pasted.body);
     updateActiveNote({ title: pasted.title, content: pasted.body });
     showFeedback("第一行已作为标题");
-    window.setTimeout(() => {
-      bodyInputRef.current?.focus();
-      bodyInputRef.current?.setSelectionRange(pasted.body.length, pasted.body.length);
-    }, 0);
+    window.setTimeout(() => focusEditor(bodyEditorRef.current), 0);
   };
 
   const saveMessage = {
@@ -608,71 +642,18 @@ export default function Home() {
     /\s/g,
     "",
   ).length;
-  const sidebarHidden = isMobile && !sidebarOpen;
-
-  const closeSidebar = () => {
-    setSidebarOpen(false);
-    window.setTimeout(() => menuButtonRef.current?.focus(), 0);
-  };
-
-  const handleSidebarKeyDown = (
-    event: ReactKeyboardEvent<HTMLElement>,
-  ) => {
-    if (!isMobile || !sidebarOpen || event.key !== "Tab") return;
-    const focusable = Array.from(
-      sidebarRef.current?.querySelectorAll<HTMLElement>(
-        "button:not([disabled]), [href], input, textarea, [tabindex]",
-      ) ?? [],
-    ).filter((element) => element.tabIndex >= 0);
-    if (focusable.length === 0) return;
-
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-
   return (
     <main className="app-shell" aria-busy={!ready}>
-      <button
-        type="button"
-        className={`sidebar-backdrop ${sidebarOpen ? "is-visible" : ""}`}
-        aria-label="关闭文本列表"
-        onClick={closeSidebar}
-      />
-
-      <aside
-        ref={sidebarRef}
-        id="notes-sidebar"
-        className={`sidebar ${sidebarOpen ? "is-open" : ""}`}
-        aria-label="文本列表"
-        aria-hidden={sidebarHidden || undefined}
-        aria-modal={isMobile && sidebarOpen ? true : undefined}
-        role={isMobile ? "dialog" : undefined}
-        inert={sidebarHidden || undefined}
-        onKeyDown={handleSidebarKeyDown}
-      >
+      <aside id="notes-sidebar" className="sidebar" aria-label="文本列表">
         <div className="sidebar-header">
           <div className="sidebar-heading">
             <div>
-              <h1>暂存</h1>
+              <h2>暂存</h2>
               <p>{notes.length} 篇文本</p>
             </div>
-            <button
-              type="button"
-              className="sidebar-close"
-              onClick={closeSidebar}
-            >
-              关闭
-            </button>
           </div>
-          <button type="button" className="primary-button" onClick={addNote}>
-            ＋ 新建
+          <button type="button" onClick={addNote}>
+            新建文本
           </button>
         </div>
 
@@ -687,12 +668,7 @@ export default function Home() {
             const tabId = noteTabId(note.id);
 
             return (
-              <div
-                className="note-row"
-                data-selected={selected ? "true" : "false"}
-                role="presentation"
-                key={note.id}
-              >
+              <div className="note-row" role="presentation" key={note.id}>
                 <button
                   ref={(element) => {
                     tabRefs.current[index] = element;
@@ -706,15 +682,17 @@ export default function Home() {
                   aria-controls="writing-panel"
                   onClick={(event) =>
                     selectNote(note.id, {
-                      closeSidebar: isMobile,
-                      focusEditor: isMobile || event.detail > 0,
+                      focusEditor: event.detail > 0,
                     })
                   }
                   onKeyDown={(event) => handleTabKeyDown(event, index)}
                 >
-                  <span className="note-title">{displayTitle(note.title)}</span>
-                  <span className="note-preview">{notePreview(note.content)}</span>
-                  <span className="note-time">{formatUpdatedAt(note.updatedAt)}</span>
+                  <span aria-hidden="true">{selected ? "当前" : ""}</span>
+                  <span className="note-copy">
+                    <strong>{displayTitle(note.title)}</strong>
+                    <span>{notePreview(note.content)}</span>
+                  </span>
+                  <span>{formatUpdatedAt(note.updatedAt)}</span>
                 </button>
               </div>
             );
@@ -724,94 +702,92 @@ export default function Home() {
         <p className="local-note">所有内容只保存在这个浏览器中</p>
       </aside>
 
-      <section
-        className="workspace"
-        aria-hidden={isMobile && sidebarOpen ? true : undefined}
-        inert={isMobile && sidebarOpen ? true : undefined}
-      >
-        <button
-          ref={menuButtonRef}
-          type="button"
-          className="mobile-menu-button"
-          aria-expanded={sidebarOpen}
-          aria-controls="notes-sidebar"
-          onClick={() => {
-            setSidebarOpen(true);
-            window.setTimeout(() => tabRefs.current[activeIndex]?.focus(), 0);
-          }}
-        >
-          文本列表
-        </button>
-
+      <section className="workspace">
         <div className="writing-area">
-          <section
-            className="writing-page"
-            role="tabpanel"
-            id="writing-panel"
-            aria-labelledby={noteTabId(activeNote.id)}
-          >
-            <label className="sr-only" htmlFor="note-title-input">
-              第一行（标题）
-            </label>
-            <input
-              ref={titleInputRef}
-              id="note-title-input"
-              className="title-line"
-              value={activeNote.title}
-              placeholder="第一行就是标题"
-              autoComplete="off"
-              onChange={(event) => updateActiveNote({ title: event.target.value })}
-              onKeyDown={handleTitleKeyDown}
-              onPaste={handleTitlePaste}
-            />
+          {ready ? (
+            <article
+              key={activeNote.id}
+              className="writing-page"
+              role="tabpanel"
+              id="writing-panel"
+              aria-labelledby={noteTabId(activeNote.id)}
+            >
+              <h1
+                ref={titleEditorRef}
+                className="title-line"
+                contentEditable="plaintext-only"
+                suppressContentEditableWarning
+                role="textbox"
+                aria-label="第一行（标题）"
+                aria-multiline="false"
+                onInput={syncEditors}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                  syncEditors();
+                }}
+                onBeforeInput={(event) => {
+                  const inputType = (event.nativeEvent as InputEvent).inputType;
+                  if (inputType === "insertParagraph" || inputType === "insertLineBreak") {
+                    event.preventDefault();
+                    focusEditor(bodyEditorRef.current, true);
+                  }
+                }}
+                onKeyDown={handleTitleKeyDown}
+                onPaste={handleTitlePaste}
+              />
 
-            <label className="sr-only" htmlFor="note-body-input">
-              正文
-            </label>
-            <textarea
-              ref={bodyInputRef}
-              id="note-body-input"
-              className="body-text"
-              value={activeNote.content}
-              placeholder="从这里继续写，或者直接粘贴一段文字…"
-              spellCheck="true"
-              onChange={(event) => updateActiveNote({ content: event.target.value })}
-              onKeyDown={handleBodyKeyDown}
-              onPaste={handleBodyPaste}
-            />
-          </section>
+              <div
+                ref={bodyEditorRef}
+                className="body-text"
+                contentEditable="plaintext-only"
+                suppressContentEditableWarning
+                role="textbox"
+                aria-label="正文"
+                aria-multiline="true"
+                spellCheck="true"
+                onInput={syncEditors}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composingRef.current = false;
+                  syncEditors();
+                }}
+                onKeyDown={handleBodyKeyDown}
+                onPaste={handleBodyPaste}
+              />
+            </article>
+          ) : (
+            <p>正在读取本机内容…</p>
+          )}
         </div>
 
         <footer className="workspace-footer">
-          <span aria-live="polite">{saveMessage}</span>
-          <span>{characterCount} 字</span>
-          <button type="button" className="text-button" onClick={copyCurrentNote}>
-            复制全文
-          </button>
-          <button
-            type="button"
-            className="text-button"
-            onClick={() => removeNote(activeNote)}
-          >
-            删除当前
-          </button>
-        </footer>
-      </section>
-
-      {(deletedNote || feedback) && (
-        <div className="toast" role="status" aria-live="polite">
-          <span>
+          <span aria-live="polite">
             {deletedNote
               ? `已删除“${displayTitle(deletedNote.note.title)}”`
-              : feedback}
+              : feedback ?? saveMessage}
           </span>
           {deletedNote && (
             <button type="button" onClick={undoDelete}>
               撤销
             </button>
           )}
-        </div>
-      )}
+          <span>{characterCount} 字</span>
+          <button type="button" onClick={copyCurrentNote}>
+            复制全文
+          </button>
+          <button
+            type="button"
+            onClick={() => removeNote(activeNote)}
+          >
+            删除当前
+          </button>
+        </footer>
+      </section>
     </main>
   );
 }

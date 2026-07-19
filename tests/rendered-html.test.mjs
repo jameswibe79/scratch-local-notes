@@ -31,8 +31,7 @@ test("server-renders the full-page vertical text tool", async () => {
   const html = await response.text();
   assert.match(html, /<title>暂存<\/title>/i);
   assert.match(html, /aria-orientation="vertical"/);
-  assert.match(html, /第一行就是标题/);
-  assert.match(html, /从这里继续写/);
+  assert.match(html, /正在读取本机内容/);
   assert.match(html, /所有内容只保存在这个浏览器中/);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/i);
 });
@@ -53,11 +52,51 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /aria-orientation="vertical"/);
   assert.match(page, /已复制全文/);
   assert.match(page, /undoDelete/);
+  assert.match(page, /contentEditable="plaintext-only"/);
+  assert.match(page, /<h1/);
+  assert.match(page, /writeEditorText/);
+  assert.doesNotMatch(page, /<input\b|<textarea\b/);
 
   assert.match(css, /grid-template-columns:\s*18rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.writing-page/);
   assert.match(css, /\.title-line/);
   assert.match(css, /\.body-text/);
-  assert.doesNotMatch(css, /gradient\(/i);
-  assert.match(css, /--accent:\s*#376452/);
+
+  const layoutProperties = new Set([
+    "align-items",
+    "box-sizing",
+    "display",
+    "flex",
+    "flex-wrap",
+    "gap",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "justify-content",
+    "justify-items",
+    "margin",
+    "margin-inline",
+    "margin-right",
+    "margin-top",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "overflow",
+    "overflow-y",
+    "padding",
+    "padding-bottom",
+    "padding-inline",
+    "position",
+    "width",
+  ]);
+  const declarations = [...css.matchAll(/^\s*([a-z-]+)\s*:/gm)].map(
+    (match) => match[1],
+  );
+  const nonLayoutProperties = declarations.filter(
+    (property) => !layoutProperties.has(property),
+  );
+
+  assert.deepEqual(nonLayoutProperties, []);
+  assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|\brgba?\(|\bhsla?\(|\bvar\(/i);
 });
