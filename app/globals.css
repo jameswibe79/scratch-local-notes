@@ -1,0 +1,141 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+}
+
+button,
+input {
+  min-height: 2.75rem;
+}
+
+button {
+  padding-inline: 0.75rem;
+}
+
+.app {
+  width: min(100%, 70rem);
+  min-height: 100dvh;
+  margin-inline: auto;
+  padding: 1rem;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 1rem;
+}
+
+.page-header {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.page-header h1,
+.page-header p {
+  margin: 0;
+}
+
+.page-header p {
+  margin-top: 0.25rem;
+}
+
+.tabs {
+  display: flex;
+  gap: 0.5rem;
+  overflow-x: auto;
+  padding-bottom: 0.25rem;
+}
+
+.tab {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: stretch;
+  gap: 0.125rem;
+}
+
+.tab button:first-child {
+  max-width: 14rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab button[aria-selected="true"] {
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.tab button:last-child {
+  min-width: 2.75rem;
+  padding-inline: 0.5rem;
+}
+
+.editor {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0.75rem;
+}
+
+.field {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.field input,
+.field textarea {
+  width: 100%;
+  padding: 0.75rem;
+}
+
+.content-field {
+  min-height: 0;
+}
+
+.content-field textarea {
+  min-height: 24rem;
+  height: 100%;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.status-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  font-size: 0.875rem;
+}
+
+@media (max-width: 40rem) {
+  .app {
+    padding: 0.75rem;
+  }
+
+  .page-header {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .content-field textarea {
+    min-height: 60dvh;
+  }
+
+  .status-line {
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+}
