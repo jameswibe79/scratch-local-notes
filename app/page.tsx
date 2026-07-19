@@ -9,97 +9,103 @@ import {
   useRef,
   useState,
 } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type {
+  ChangeEvent as ReactChangeEvent,
+  DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   documentTextToFields,
   fieldsToDocumentText,
 } from "./note-text.mjs";
+import {
+  canMoveNote,
+  moveNote,
+  orderPinnedNotes,
+  parseBackup,
+  parseStoredNotes,
+  reorderNote,
+  serializeBackup,
+  setNotePinned,
+} from "./note-store.mjs";
+import { getInterfaceLanguage, UI_TEXT } from "./ui-text.mjs";
 
 type Note = {
   id: string;
   title: string;
   content: string;
   updatedAt: number;
+  pinned?: boolean;
+};
+
+type TrashedNote = {
+  id: string;
+  note: Note;
+  deletedAt: number;
+  index: number;
+  replacementId: string | null;
+  replacementCreatedAt: number | null;
 };
 
 type StoredNotes = {
   version: 1;
   activeId: string;
   notes: Note[];
+  trash: TrashedNote[];
 };
 
 type SaveState = "loading" | "dirty" | "saved" | "error";
 
 type DeletedNote = {
+  trashId: string;
   note: Note;
   index: number;
   replacementId: string | null;
 };
 
 const STORAGE_KEY = "zancun-local-notes-v1";
+const MAX_BACKUP_SIZE = 5 * 1024 * 1024;
 
 const firstNote: Note = {
   id: "first-note",
   title: "",
   content: "",
   updatedAt: 0,
+  pinned: false,
 };
 
-function makeNote(): Note {
-  const id =
+function makeId() {
+  return (
     typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
+}
 
+function makeNote(): Note {
   return {
-    id,
+    id: makeId(),
     title: "",
     content: "",
     updatedAt: Date.now(),
+    pinned: false,
   };
 }
 
-function readStoredNotes(value: string | null): StoredNotes | null {
-  if (!value) return null;
-
-  try {
-    const parsed = JSON.parse(value) as Partial<StoredNotes>;
-    if (!Array.isArray(parsed.notes) || parsed.notes.length === 0) return null;
-
-    const notes = parsed.notes
-      .filter(
-        (note): note is Note =>
-          typeof note === "object" &&
-          note !== null &&
-          typeof note.id === "string" &&
-          note.id.length > 0 &&
-          typeof note.title === "string" &&
-          typeof note.content === "string",
-      )
-      .map((note) => ({
-        ...note,
-        updatedAt:
-          typeof note.updatedAt === "number" ? note.updatedAt : Date.now(),
-      }));
-
-    if (notes.length === 0) return null;
-
-    const activeId = notes.some((note) => note.id === parsed.activeId)
-      ? (parsed.activeId as string)
-      : notes[0].id;
-
-    return { version: 1, activeId, notes };
-  } catch {
-    return null;
-  }
-}
-
-function displayTitle(title: string) {
-  return title.trim() || "未命名文本";
+function displayTitle(title: string, unnamed: string) {
+  return title.trim() || unnamed;
 }
 
 function noteTabId(id: string) {
   return `note-tab-${encodeURIComponent(id).replaceAll("%", "_")}`;
+}
+
+function formatDeletedDate(timestamp: number, language: "zh" | "en") {
+  return new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  }).format(new Date(timestamp));
 }
 
 function readEditorText(element: HTMLElement | null) {
@@ -132,18 +138,27 @@ function focusEditor(element: HTMLElement | null) {
 }
 
 export default function Home() {
+  const [language, setLanguage] = useState<"zh" | "en">("zh");
+  const text = UI_TEXT[language];
   const [notes, setNotes] = useState<Note[]>([firstNote]);
   const [activeId, setActiveId] = useState(firstNote.id);
   const [ready, setReady] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("loading");
+  const [trash, setTrash] = useState<TrashedNote[]>([]);
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const editorRef = useRef<HTMLElement>(null);
+  const textRef = useRef(text);
+  const manageDialogRef = useRef<HTMLDialogElement>(null);
+  const trashDialogRef = useRef<HTMLDialogElement>(null);
+  const backupInputRef = useRef<HTMLInputElement>(null);
   const editorNoteIdRef = useRef<string | null>(null);
   const composingRef = useRef(false);
+  const draggedNoteIdRef = useRef<string | null>(null);
   const tabRefs = useRef<Array<HTMLDivElement | null>>([]);
   const notesRef = useRef(notes);
+  const trashRef = useRef(trash);
   const activeIdRef = useRef(activeId);
   const readyRef = useRef(false);
   const dirtyRef = useRef(false);
@@ -168,6 +183,7 @@ export default function Home() {
         version: 1,
         activeId: activeIdRef.current,
         notes: notesRef.current,
+        trash: trashRef.current,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
       dirtyRef.current = false;
@@ -189,15 +205,46 @@ export default function Home() {
     saveTimerRef.current = window.setTimeout(persistNow, 300);
   }, [persistNow]);
 
-  const applyState = useCallback(
-    (nextNotes: Note[], nextActiveId: string, shouldSave = true) => {
+  const applySnapshot = useCallback(
+    (
+      nextNotes: Note[],
+      nextActiveId: string,
+      nextTrash: TrashedNote[],
+      shouldSave = true,
+    ) => {
       notesRef.current = nextNotes;
       activeIdRef.current = nextActiveId;
+      trashRef.current = nextTrash;
       setNotes(nextNotes);
       setActiveId(nextActiveId);
+      setTrash(nextTrash);
       if (shouldSave) queueSave();
     },
     [queueSave],
+  );
+
+  const applyState = useCallback(
+    (nextNotes: Note[], nextActiveId: string, shouldSave = true) => {
+      applySnapshot(
+        nextNotes,
+        nextActiveId,
+        trashRef.current,
+        shouldSave,
+      );
+    },
+    [applySnapshot],
+  );
+
+  const applyTrash = useCallback(
+    (nextTrash: TrashedNote[], shouldSave = true) => {
+      applySnapshot(
+        notesRef.current,
+        activeIdRef.current,
+        nextTrash,
+        shouldSave,
+      );
+    },
+    [applySnapshot],
   );
 
   const updateDeletedNote = useCallback((value: DeletedNote | null) => {
@@ -267,6 +314,10 @@ export default function Home() {
       const currentNotes = notesRef.current;
       const index = currentNotes.findIndex((item) => item.id === note.id);
       if (index < 0) return;
+      if (currentNotes.length === 1 && fieldsToDocumentText(note) === "") {
+        showFeedback(textRef.current.alreadyBlank);
+        return;
+      }
 
       const remaining = currentNotes.filter((item) => item.id !== note.id);
       const replacement = remaining.length === 0 ? makeNote() : null;
@@ -275,14 +326,27 @@ export default function Home() {
       const nextActiveId = deletingActive
         ? nextNotes[Math.min(index, nextNotes.length - 1)].id
         : activeIdRef.current;
+      const trashEntry: TrashedNote = {
+        id: makeId(),
+        note,
+        deletedAt: Date.now(),
+        index,
+        replacementId: replacement?.id ?? null,
+        replacementCreatedAt: replacement?.updatedAt ?? null,
+      };
       const deleted: DeletedNote = {
+        trashId: trashEntry.id,
         note,
         index,
         replacementId: replacement?.id ?? null,
       };
 
       updateDeletedNote(deleted);
-      applyState(nextNotes, nextActiveId);
+      applySnapshot(
+        nextNotes,
+        nextActiveId,
+        [trashEntry, ...trashRef.current],
+      );
 
       if (deleteTimerRef.current !== null) {
         window.clearTimeout(deleteTimerRef.current);
@@ -297,7 +361,7 @@ export default function Home() {
       );
       window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
     },
-    [applyState, updateDeletedNote],
+    [applySnapshot, showFeedback, updateDeletedNote],
   );
 
   const undoDelete = useCallback(() => {
@@ -312,15 +376,20 @@ export default function Home() {
       0,
       deleted.note,
     );
-    applyState(currentNotes, deleted.note.id);
+    const nextNotes = orderPinnedNotes(currentNotes);
+    applySnapshot(
+      nextNotes,
+      deleted.note.id,
+      trashRef.current.filter((entry) => entry.id !== deleted.trashId),
+    );
     updateDeletedNote(null);
     if (deleteTimerRef.current !== null) {
       window.clearTimeout(deleteTimerRef.current);
       deleteTimerRef.current = null;
     }
-    showFeedback("已恢复文本");
+    showFeedback(textRef.current.restored);
     focusWritingArea();
-  }, [applyState, focusWritingArea, showFeedback, updateDeletedNote]);
+  }, [applySnapshot, focusWritingArea, showFeedback, updateDeletedNote]);
 
   const copyCurrentNote = useCallback(async () => {
     const note = notesRef.current.find(
@@ -344,19 +413,262 @@ export default function Home() {
         temporary.remove();
         if (!copied) throw new Error("copy failed");
       }
-      showFeedback("已复制全文");
+      showFeedback(textRef.current.copied);
     } catch {
-      showFeedback("复制失败，请手动选择文字");
+      showFeedback(textRef.current.copyFailed);
     }
   }, [showFeedback]);
 
+  const exportBackup = useCallback(() => {
+    const backup = serializeBackup({
+      version: 1,
+      activeId: activeIdRef.current,
+      notes: notesRef.current,
+      trash: trashRef.current,
+    });
+    const blob = new Blob([backup], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `zancun-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    anchor.hidden = true;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    manageDialogRef.current?.close();
+    showFeedback(textRef.current.backupExported);
+  }, [showFeedback]);
+
+  const handleBackupFile = useCallback(
+    async (event: ReactChangeEvent<HTMLInputElement>) => {
+      const file = event.currentTarget.files?.[0];
+      event.currentTarget.value = "";
+      if (!file) return;
+      if (file.size > MAX_BACKUP_SIZE) {
+        showFeedback(textRef.current.backupTooLarge);
+        return;
+      }
+
+      try {
+        const restored = parseBackup(await file.text()) as StoredNotes | null;
+        if (!restored) {
+          showFeedback(textRef.current.backupInvalid);
+          return;
+        }
+        if (
+          !window.confirm(
+            textRef.current.restoreConfirm(
+              restored.notes.length,
+              restored.trash.length,
+            ),
+          )
+        ) {
+          return;
+        }
+
+        if (saveTimerRef.current !== null) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        if (deleteTimerRef.current !== null) {
+          window.clearTimeout(deleteTimerRef.current);
+          deleteTimerRef.current = null;
+        }
+        updateDeletedNote(null);
+        editorNoteIdRef.current = null;
+        applySnapshot(
+          restored.notes,
+          restored.activeId,
+          restored.trash,
+          false,
+        );
+        const saved = persistNow();
+        manageDialogRef.current?.close();
+        showFeedback(
+          saved
+            ? textRef.current.backupRestored
+            : textRef.current.saveFailed,
+        );
+        focusWritingArea();
+      } catch {
+        showFeedback(textRef.current.backupInvalid);
+      }
+    },
+    [
+      applySnapshot,
+      focusWritingArea,
+      persistNow,
+      showFeedback,
+      updateDeletedNote,
+    ],
+  );
+
+  const toggleActivePin = useCallback(() => {
+    const current = notesRef.current.find(
+      (note) => note.id === activeIdRef.current,
+    );
+    if (!current) return;
+    const pinned = current.pinned !== true;
+    applyState(
+      setNotePinned(notesRef.current, current.id, pinned),
+      current.id,
+    );
+    showFeedback(pinned ? textRef.current.pinned : textRef.current.unpinned);
+  }, [applyState, showFeedback]);
+
+  const moveActiveNote = useCallback(
+    (direction: -1 | 1) => {
+      const currentId = activeIdRef.current;
+      const nextNotes = moveNote(notesRef.current, currentId, direction);
+      if (nextNotes === notesRef.current) return;
+      applyState(nextNotes, currentId);
+      showFeedback(textRef.current.moved);
+    },
+    [applyState, showFeedback],
+  );
+
+  const handleNoteDrop = useCallback(
+    (event: ReactDragEvent<HTMLDivElement>, targetId: string) => {
+      event.preventDefault();
+      const draggedId = draggedNoteIdRef.current;
+      draggedNoteIdRef.current = null;
+      if (!draggedId) return;
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const placeAfter = event.clientY > bounds.top + bounds.height / 2;
+      const nextNotes = reorderNote(
+        notesRef.current,
+        draggedId,
+        targetId,
+        placeAfter,
+      );
+      if (nextNotes === notesRef.current) return;
+      applyState(nextNotes, activeIdRef.current);
+      showFeedback(textRef.current.moved);
+    },
+    [applyState, showFeedback],
+  );
+
+  const openTrash = useCallback(() => {
+    manageDialogRef.current?.close();
+    window.setTimeout(() => trashDialogRef.current?.showModal(), 0);
+  }, []);
+
+  const restoreTrashEntry = useCallback(
+    (trashId: string) => {
+      const entry = trashRef.current.find((item) => item.id === trashId);
+      if (!entry) return;
+
+      let restoredNote = entry.note;
+      let restoredAsCopy = false;
+      if (notesRef.current.some((note) => note.id === restoredNote.id)) {
+        restoredNote = { ...restoredNote, id: makeId() };
+        restoredAsCopy = true;
+      }
+
+      let currentNotes = notesRef.current;
+      if (entry.replacementId && entry.replacementCreatedAt !== null) {
+        currentNotes = currentNotes.filter((note) => {
+          const isUntouchedPlaceholder =
+            note.id === entry.replacementId &&
+            note.updatedAt === entry.replacementCreatedAt &&
+            note.pinned !== true &&
+            fieldsToDocumentText(note) === "";
+          return !isUntouchedPlaceholder;
+        });
+      }
+
+      const inserted = [...currentNotes];
+      inserted.splice(
+        Math.min(entry.index, inserted.length),
+        0,
+        restoredNote,
+      );
+      const nextNotes = orderPinnedNotes(inserted);
+      const nextTrash = trashRef.current.filter((item) => item.id !== trashId);
+      editorNoteIdRef.current = null;
+      applySnapshot(nextNotes, restoredNote.id, nextTrash);
+      updateDeletedNote(null);
+      trashDialogRef.current?.close();
+      showFeedback(
+        restoredAsCopy
+          ? textRef.current.restoredAsCopy
+          : textRef.current.restored,
+      );
+      focusWritingArea();
+    },
+    [
+      applySnapshot,
+      focusWritingArea,
+      showFeedback,
+      updateDeletedNote,
+    ],
+  );
+
+  const permanentlyDeleteTrashEntry = useCallback(
+    (trashId: string) => {
+      const entry = trashRef.current.find((item) => item.id === trashId);
+      if (!entry) return;
+      if (
+        !window.confirm(
+          textRef.current.deleteForeverConfirm(
+            displayTitle(entry.note.title, textRef.current.unnamed),
+          ),
+        )
+      ) {
+        return;
+      }
+      applyTrash(trashRef.current.filter((item) => item.id !== trashId));
+      if (deletedNoteRef.current?.trashId === trashId) updateDeletedNote(null);
+      showFeedback(textRef.current.deletedForever);
+    },
+    [applyTrash, showFeedback, updateDeletedNote],
+  );
+
+  const clearTrash = useCallback(() => {
+    if (trashRef.current.length === 0) return;
+    if (
+      !window.confirm(
+        textRef.current.clearTrashConfirm(trashRef.current.length),
+      )
+    ) {
+      return;
+    }
+    applyTrash([]);
+    updateDeletedNote(null);
+    trashDialogRef.current?.close();
+    showFeedback(textRef.current.trashCleared);
+  }, [applyTrash, showFeedback, updateDeletedNote]);
+
+  useEffect(() => {
+    const applySystemLanguage = () => {
+      const nextLanguage = getInterfaceLanguage(
+        navigator.languages?.length ? navigator.languages : navigator.language,
+      ) as "zh" | "en";
+      textRef.current = UI_TEXT[nextLanguage];
+      setLanguage(nextLanguage);
+      document.documentElement.lang = nextLanguage === "zh" ? "zh-CN" : "en";
+      document.title = UI_TEXT[nextLanguage].appName;
+    };
+
+    applySystemLanguage();
+    window.addEventListener("languagechange", applySystemLanguage);
+    return () => {
+      window.removeEventListener("languagechange", applySystemLanguage);
+    };
+  }, []);
+
   useEffect(() => {
     try {
-      const stored = readStoredNotes(localStorage.getItem(STORAGE_KEY));
+      const stored = parseStoredNotes(
+        localStorage.getItem(STORAGE_KEY),
+      ) as StoredNotes | null;
       if (stored) {
         notesRef.current = stored.notes;
+        trashRef.current = stored.trash;
         activeIdRef.current = stored.activeId;
         setNotes(stored.notes);
+        setTrash(stored.trash);
         setActiveId(stored.activeId);
       }
       setSaveState("saved");
@@ -390,7 +702,7 @@ export default function Home() {
   useEffect(() => {
     const warnAboutAnotherWindow = (event: StorageEvent) => {
       if (event.key !== STORAGE_KEY) return;
-      showFeedback("检测到另一个窗口的修改，请避免同时编辑");
+      showFeedback(textRef.current.anotherWindow);
     };
 
     window.addEventListener("storage", warnAboutAnotherWindow);
@@ -399,6 +711,7 @@ export default function Home() {
 
   useEffect(() => {
     const handleGlobalKeys = (event: globalThis.KeyboardEvent) => {
+      if (event.isComposing || composingRef.current) return;
       const command = event.metaKey || event.ctrlKey;
       if (command && event.key.toLowerCase() === "n") {
         event.preventDefault();
@@ -407,7 +720,9 @@ export default function Home() {
       if (command && event.key.toLowerCase() === "s") {
         event.preventDefault();
         const saved = persistNow();
-        showFeedback(saved ? "已保存到本机" : "未能保存到本机");
+        showFeedback(
+          saved ? textRef.current.savedNow : textRef.current.saveFailed,
+        );
       }
       const target = event.target;
       const editing =
@@ -441,6 +756,7 @@ export default function Home() {
             version: 1,
             activeId: activeIdRef.current,
             notes: notesRef.current,
+            trash: trashRef.current,
           };
           localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
         } catch {
@@ -458,6 +774,22 @@ export default function Home() {
     event: ReactKeyboardEvent<HTMLDivElement>,
     index: number,
   ) => {
+    if (
+      event.altKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      event.preventDefault();
+      const current = notes[index];
+      const direction = event.key === "ArrowUp" ? -1 : 1;
+      const nextNotes = moveNote(notesRef.current, current.id, direction);
+      if (nextNotes === notesRef.current) return;
+      applyState(nextNotes, current.id);
+      showFeedback(textRef.current.moved);
+      const nextIndex = nextNotes.findIndex((note) => note.id === current.id);
+      window.setTimeout(() => tabRefs.current[nextIndex]?.focus(), 0);
+      return;
+    }
+
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       selectNote(notes[index].id, { focusEditor: true });
@@ -489,23 +821,36 @@ export default function Home() {
   );
 
   const saveMessage = {
-    loading: "读取中…",
-    dirty: "保存中…",
-    saved: "本机",
-    error: "无法保存，请先复制内容",
+    loading: text.loading,
+    dirty: text.saving,
+    saved: text.local,
+    error: text.saveError,
   }[saveState];
   const characterCount = fieldsToDocumentText(activeNote).replace(/\s/g, "").length;
   return (
     <main className="app-shell" aria-busy={!ready}>
-      <aside id="notes-sidebar" className="sidebar" aria-label="文本列表">
+      <aside
+        id="notes-sidebar"
+        className="sidebar"
+        aria-label={text.notesList}
+      >
         <header className="sidebar-header">
-          <strong>暂存</strong>
-          <small aria-label={`${notes.length} 篇文本`}>{notes.length}</small>
+          <strong>{text.appName}</strong>
+          <small aria-label={text.count(notes.length)}>{notes.length}</small>
+          <button
+            type="button"
+            className="manage-note-button"
+            aria-label={text.manage}
+            title={text.manage}
+            onClick={() => manageDialogRef.current?.showModal()}
+          >
+            ⋯
+          </button>
           <button
             type="button"
             className="new-note-button"
-            aria-label="新建文本"
-            title="新建文本"
+            aria-label={text.newNote}
+            title={text.newNote}
             onClick={addNote}
           >
             ＋
@@ -515,7 +860,7 @@ export default function Home() {
         <div
           className="note-list"
           role="tablist"
-          aria-label="文本标签"
+          aria-label={text.tabsLabel}
           aria-orientation="vertical"
         >
           {notes.map((note, index) => {
@@ -533,6 +878,20 @@ export default function Home() {
                 tabIndex={selected ? 0 : -1}
                 aria-selected={selected}
                 aria-controls="writing-panel"
+                draggable
+                onDragStart={(event) => {
+                  draggedNoteIdRef.current = note.id;
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("text/plain", note.id);
+                }}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                }}
+                onDrop={(event) => handleNoteDrop(event, note.id)}
+                onDragEnd={() => {
+                  draggedNoteIdRef.current = null;
+                }}
                 onClick={(event) =>
                   selectNote(note.id, {
                     focusEditor: event.detail > 0,
@@ -542,16 +901,23 @@ export default function Home() {
                 key={note.id}
               >
                 {selected ? (
-                  <strong className="note-label">{displayTitle(note.title)}</strong>
+                  <strong className="note-label">
+                    {displayTitle(note.title, text.unnamed)}
+                  </strong>
                 ) : (
-                  <span className="note-label">{displayTitle(note.title)}</span>
+                  <span className="note-label">
+                    {displayTitle(note.title, text.unnamed)}
+                  </span>
+                )}
+                {note.pinned === true && (
+                  <small className="pin-mark">{text.pinnedMark}</small>
                 )}
               </div>
             );
           })}
         </div>
 
-        <small className="local-note">仅保存在此浏览器</small>
+        <small className="local-note">{text.localOnly}</small>
       </aside>
 
       <section className="workspace">
@@ -569,7 +935,7 @@ export default function Home() {
               contentEditable="plaintext-only"
               suppressContentEditableWarning
               role="textbox"
-              aria-label="文本内容，第一行会作为标签标题"
+              aria-label={text.editorLabel}
               aria-multiline="true"
               spellCheck="true"
               onInput={() => syncEditor()}
@@ -583,33 +949,158 @@ export default function Home() {
               }}
             />
           ) : (
-            <p>读取中…</p>
+            <p>{text.loading}</p>
           )}
         </div>
 
         <footer className="workspace-footer">
           <span aria-live="polite">
             {deletedNote
-              ? `已删除“${displayTitle(deletedNote.note.title)}”`
+              ? text.deleted(
+                  displayTitle(deletedNote.note.title, text.unnamed),
+                )
               : feedback ?? saveMessage}
           </span>
           {deletedNote && (
             <button type="button" onClick={undoDelete}>
-              撤销
+              {text.undo}
             </button>
           )}
-          <span>{characterCount} 字</span>
+          <span>{text.characters(characterCount)}</span>
           <button type="button" onClick={copyCurrentNote}>
-            复制
+            {text.copy}
           </button>
           <button
             type="button"
             onClick={() => removeNote(activeNote)}
           >
-            删除
+            {text.remove}
           </button>
         </footer>
       </section>
+
+      <dialog
+        ref={manageDialogRef}
+        className="manage-dialog"
+        aria-labelledby="manage-dialog-title"
+      >
+        <form method="dialog" className="dialog-layout">
+          <header className="dialog-header">
+            <strong id="manage-dialog-title">{text.manage}</strong>
+            <button value="close">{text.close}</button>
+          </header>
+
+          <section className="dialog-section">
+            <p>
+              {text.currentNote}: {displayTitle(activeNote.title, text.unnamed)}
+            </p>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                aria-pressed={activeNote.pinned === true}
+                onClick={toggleActivePin}
+              >
+                {activeNote.pinned === true ? text.unpin : text.pin}
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveNote(notes, activeNote.id, -1)}
+                onClick={() => moveActiveNote(-1)}
+              >
+                {text.moveUp}
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveNote(notes, activeNote.id, 1)}
+                onClick={() => moveActiveNote(1)}
+              >
+                {text.moveDown}
+              </button>
+            </div>
+          </section>
+
+          <section className="dialog-section">
+            <p>{text.localData}</p>
+            <div className="dialog-actions">
+              <button type="button" onClick={exportBackup}>
+                {text.exportBackup}
+              </button>
+              <button
+                type="button"
+                onClick={() => backupInputRef.current?.click()}
+              >
+                {text.restoreBackup}
+              </button>
+              <button type="button" onClick={openTrash}>
+                {text.trashCount(trash.length)}
+              </button>
+            </div>
+          </section>
+
+          <input
+            ref={backupInputRef}
+            type="file"
+            accept="application/json,.json"
+            aria-label={text.backupFileLabel}
+            onChange={handleBackupFile}
+            hidden
+          />
+        </form>
+      </dialog>
+
+      <dialog
+        ref={trashDialogRef}
+        className="trash-dialog"
+        aria-labelledby="trash-dialog-title"
+      >
+        <form method="dialog" className="dialog-layout">
+          <header className="dialog-header">
+            <strong id="trash-dialog-title">{text.trashTitle}</strong>
+            <button value="close">{text.close}</button>
+          </header>
+
+          {trash.length === 0 ? (
+            <p className="empty-trash">{text.trashEmpty}</p>
+          ) : (
+            <div className="trash-list">
+              {trash.map((entry) => (
+                <article className="trash-row" key={entry.id}>
+                  <div className="trash-copy">
+                    <span>{displayTitle(entry.note.title, text.unnamed)}</span>
+                    <small>
+                      {text.deletedDate(
+                        formatDeletedDate(entry.deletedAt, language),
+                      )}
+                    </small>
+                  </div>
+                  <div className="trash-actions">
+                    <button
+                      type="button"
+                      onClick={() => restoreTrashEntry(entry.id)}
+                    >
+                      {text.restore}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => permanentlyDeleteTrashEntry(entry.id)}
+                    >
+                      {text.deleteForever}
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {trash.length > 0 && (
+            <div className="dialog-actions">
+              <button type="button" onClick={clearTrash}>
+                {text.clearTrash}
+              </button>
+            </div>
+          )}
+        </form>
+      </dialog>
     </main>
   );
 }

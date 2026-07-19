@@ -5,6 +5,18 @@ import {
   documentTextToFields,
   fieldsToDocumentText,
 } from "../app/note-text.mjs";
+import {
+  BACKUP_FORMAT,
+  canMoveNote,
+  moveNote,
+  orderPinnedNotes,
+  parseBackup,
+  parseStoredNotes,
+  reorderNote,
+  serializeBackup,
+  setNotePinned,
+} from "../app/note-store.mjs";
+import { getInterfaceLanguage, UI_TEXT } from "../app/ui-text.mjs";
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -63,6 +75,173 @@ test("derives the label from the first physical line", () => {
   );
 });
 
+test("migrates existing version 1 local notes without losing their order", () => {
+  const stored = parseStoredNotes(
+    JSON.stringify({
+      version: 1,
+      activeId: "second",
+      notes: [
+        { id: "first", title: "一", content: "", updatedAt: 1 },
+        { id: "second", title: "二", content: "正文", updatedAt: 2 },
+      ],
+    }),
+  );
+
+  assert.deepEqual(stored, {
+    version: 1,
+    activeId: "second",
+    notes: [
+      {
+        id: "first",
+        title: "一",
+        content: "",
+        updatedAt: 1,
+        pinned: false,
+      },
+      {
+        id: "second",
+        title: "二",
+        content: "正文",
+        updatedAt: 2,
+        pinned: false,
+      },
+    ],
+    trash: [],
+  });
+
+  const fallback = parseStoredNotes(
+    JSON.stringify({
+      version: 1,
+      activeId: "missing",
+      notes: [{ id: "kept", title: "", content: "", updatedAt: 1 }],
+    }),
+  );
+  assert.equal(fallback.activeId, "kept");
+});
+
+test("round-trips valid backups and rejects malformed replacements", () => {
+  const store = {
+    version: 1,
+    activeId: "live",
+    notes: [
+      {
+        id: "live",
+        title: "保留",
+        content: "正文",
+        updatedAt: 10,
+        pinned: true,
+      },
+    ],
+    trash: [
+      {
+        id: "trash-1",
+        note: {
+          id: "deleted",
+          title: "删除",
+          content: "",
+          updatedAt: 5,
+          pinned: false,
+        },
+        deletedAt: 20,
+        index: 0,
+        replacementId: null,
+        replacementCreatedAt: null,
+      },
+    ],
+  };
+  const serialized = serializeBackup(store);
+  assert.deepEqual(parseBackup(serialized), store);
+
+  const valid = JSON.parse(serialized);
+  assert.equal(valid.format, BACKUP_FORMAT);
+  const invalidBackups = [
+    { ...valid, format: "something-else" },
+    { ...valid, exportedAt: "not-a-date" },
+    { ...valid, activeId: "missing" },
+    { ...valid, notes: [...valid.notes, valid.notes[0]] },
+    {
+      ...valid,
+      notes: [{ ...valid.notes[0], pinned: "yes" }],
+    },
+    {
+      ...valid,
+      trash: [
+        {
+          ...valid.trash[0],
+          note: { ...valid.trash[0].note, id: "live" },
+        },
+      ],
+    },
+    {
+      ...valid,
+      trash: [
+        valid.trash[0],
+        { ...valid.trash[0], id: "trash-2" },
+      ],
+    },
+    {
+      ...valid,
+      trash: [
+        {
+          ...valid.trash[0],
+          replacementId: "placeholder",
+          replacementCreatedAt: null,
+        },
+      ],
+    },
+  ];
+
+  for (const invalid of invalidBackups) {
+    assert.equal(parseBackup(JSON.stringify(invalid)), null);
+  }
+});
+
+test("keeps pinned and regular notes in stable, independently sortable groups", () => {
+  const pinnedOne = { id: "p1", pinned: true };
+  const pinnedTwo = { id: "p2", pinned: true };
+  const regularOne = { id: "r1", pinned: false };
+  const regularTwo = { id: "r2", pinned: false };
+  const notes = [pinnedOne, pinnedTwo, regularOne, regularTwo];
+
+  assert.deepEqual(
+    orderPinnedNotes([regularOne, pinnedOne, regularTwo, pinnedTwo]).map(
+      (note) => note.id,
+    ),
+    ["p1", "p2", "r1", "r2"],
+  );
+  assert.deepEqual(
+    setNotePinned(notes, "r2", true).map((note) => note.id),
+    ["r2", "p1", "p2", "r1"],
+  );
+  assert.deepEqual(
+    setNotePinned(notes, "p1", false).map((note) => note.id),
+    ["p2", "p1", "r1", "r2"],
+  );
+  assert.equal(canMoveNote(notes, "p2", 1), false);
+  assert.equal(canMoveNote(notes, "p1", 1), true);
+  assert.equal(canMoveNote(notes, "p1", 2), false);
+  assert.strictEqual(moveNote(notes, "p2", 1), notes);
+  assert.deepEqual(
+    moveNote(notes, "p2", -1).map((note) => note.id),
+    ["p2", "p1", "r1", "r2"],
+  );
+  assert.deepEqual(
+    reorderNote(notes, "p2", "p1", false).map((note) => note.id),
+    ["p2", "p1", "r1", "r2"],
+  );
+  assert.strictEqual(reorderNote(notes, "p1", "r1", true), notes);
+});
+
+test("chooses the interface language from system language preferences", () => {
+  assert.equal(getInterfaceLanguage("zh-CN"), "zh");
+  assert.equal(getInterfaceLanguage(["zh-Hant", "en-US"]), "zh");
+  assert.equal(getInterfaceLanguage(["en-US", "zh-CN"]), "en");
+  assert.equal(getInterfaceLanguage(["ja-JP", "zh-CN"]), "zh");
+  assert.equal(getInterfaceLanguage(["ja-JP"]), "en");
+  assert.equal(getInterfaceLanguage([]), "en");
+  assert.deepEqual(Object.keys(UI_TEXT.zh).sort(), Object.keys(UI_TEXT.en).sort());
+});
+
 test("supports local persistence and writing-first interactions", async () => {
   const [page, css] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
@@ -78,7 +257,7 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /Home/);
   assert.match(page, /End/);
   assert.match(page, /aria-orientation="vertical"/);
-  assert.match(page, /已复制全文/);
+  assert.match(page, /textRef\.current\.copied/);
   assert.match(page, /undoDelete/);
   assert.equal((page.match(/contentEditable=/g) ?? []).length, 1);
   assert.match(
@@ -93,7 +272,24 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.doesNotMatch(page, /handleTitle|handleBody|splitPastedText/);
   assert.doesNotMatch(page, /aria-multiline="false"|insertParagraph|insertLineBreak/);
   assert.doesNotMatch(page, /<h1\b/);
-  assert.doesNotMatch(page, /<input\b|<textarea\b/);
+  assert.doesNotMatch(page, /<textarea\b/);
+  assert.equal((page.match(/<input\b/g) ?? []).length, 1);
+  assert.match(
+    page,
+    /<input[\s\S]{0,240}type="file"[\s\S]{0,240}accept="application\/json,\.json"[\s\S]{0,240}hidden/,
+  );
+  assert.equal((page.match(/<dialog\b/g) ?? []).length, 2);
+  assert.match(page, /serializeBackup/);
+  assert.match(page, /parseBackup/);
+  assert.match(page, /URL\.revokeObjectURL/);
+  assert.match(page, /trash:\s*trashRef\.current/);
+  assert.match(page, /draggable/);
+  assert.match(page, /onDrop=/);
+  assert.match(page, /setNotePinned/);
+  assert.match(page, /moveNote/);
+  assert.match(page, /document\.documentElement\.lang/);
+  assert.match(page, /document\.title/);
+  assert.doesNotMatch(page, /\bfetch\s*\(|XMLHttpRequest|WebSocket/);
 
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.document-editor/);
@@ -123,6 +319,7 @@ test("supports local persistence and writing-first interactions", async () => {
     "margin-inline",
     "margin-right",
     "margin-top",
+    "max-height",
     "min-height",
     "min-width",
     "outline",
