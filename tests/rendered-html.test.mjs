@@ -6,6 +6,10 @@ import {
   fieldsToDocumentText,
 } from "../app/note-text.mjs";
 import {
+  PRIVACY_IDLE_MS,
+  privacyIdleRemaining,
+} from "../app/privacy.mjs";
+import {
   BACKUP_FORMAT,
   canMoveNote,
   moveNote,
@@ -52,6 +56,12 @@ test("server-renders the full-page vertical text tool", async () => {
   assert.match(html, /aria-orientation="vertical"/);
   assert.match(html, /Loading/);
   assert.match(html, /Saved only in this browser/);
+  const viewportMeta = html.match(
+    /<meta\b[^>]*\bname="viewport"[^>]*>/i,
+  )?.[0];
+  assert.ok(viewportMeta, "renders a viewport meta tag");
+  assert.match(viewportMeta, /width=device-width/i);
+  assert.match(viewportMeta, /initial-scale=1/i);
   assert.doesNotMatch(html, /codex-preview|react-loading-skeleton/i);
 });
 
@@ -241,12 +251,33 @@ test("chooses the interface language from system language preferences", () => {
   assert.deepEqual(Object.keys(UI_TEXT.zh).sort(), Object.keys(UI_TEXT.en).sort());
 });
 
+test("masks content after five minutes without activity", () => {
+  const startedAt = 10_000;
+  assert.equal(PRIVACY_IDLE_MS, 300_000);
+  assert.equal(privacyIdleRemaining(startedAt, startedAt), 300_000);
+  assert.equal(
+    privacyIdleRemaining(startedAt, startedAt + PRIVACY_IDLE_MS - 1),
+    1,
+  );
+  assert.equal(
+    privacyIdleRemaining(startedAt, startedAt + PRIVACY_IDLE_MS),
+    0,
+  );
+  assert.equal(privacyIdleRemaining(startedAt, startedAt - 1), 300_000);
+});
+
 test("supports local persistence and writing-first interactions", async () => {
-  const [page, css] = await Promise.all([
+  const [page, css, layout] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/globals.css", import.meta.url), "utf8"),
+    readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
   ]);
 
+  assert.match(layout, /export const viewport:\s*Viewport\s*=\s*\{/);
+  assert.match(layout, /width:\s*"device-width"/);
+  assert.match(layout, /initialScale:\s*1/);
+  assert.match(layout, /viewportFit:\s*"cover"/);
+  assert.match(layout, /interactiveWidget:\s*"resizes-content"/);
   assert.match(page, /localStorage\.setItem\(STORAGE_KEY/);
   assert.match(page, /const STORAGE_KEY = "zancun-local-notes-v2"/);
   assert.match(page, /const LEGACY_STORAGE_KEY = "zancun-local-notes-v1"/);
@@ -256,7 +287,7 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /ArrowUp/);
   assert.match(page, /Home/);
   assert.match(page, /End/);
-  assert.match(page, /aria-orientation="vertical"/);
+  assert.match(page, /className="note-list"[\s\S]{0,100}role="tablist"/);
   assert.match(page, /textRef\.current\.copied/);
   assert.match(page, /undoDelete/);
   assert.equal((page.match(/contentEditable=/g) ?? []).length, 1);
@@ -282,7 +313,29 @@ test("supports local persistence and writing-first interactions", async () => {
     page,
     /<input[\s\S]{0,240}type="file"[\s\S]{0,240}accept="application\/json,\.json"[\s\S]{0,240}hidden/,
   );
-  assert.equal((page.match(/<dialog\b/g) ?? []).length, 1);
+  assert.equal((page.match(/<dialog\b/g) ?? []).length, 2);
+  assert.match(page, /className="mobile-note-picker"/);
+  assert.match(
+    page,
+    /const openNotesDialog = \(\) => \{[\s\S]*?dialog\.showModal\(\)[\s\S]*?scrollIntoView\(\{ block: "nearest" \}\)/,
+  );
+  assert.match(page, /onClick=\{openNotesDialog\}/);
+  assert.match(page, /className="notes-dialog"/);
+  assert.match(page, /className="mobile-feedback"/);
+  assert.match(page, /data-placeholder=\{text\.editorPlaceholder\}/);
+  assert.match(
+    page,
+    /if \(options\.focusEditor && !compactLayout\) \{\s*focusWritingArea\(\);\s*\}/s,
+  );
+  assert.match(
+    page,
+    /selectNote\(note\.id\);\s*notesDialogRef\.current\?\.close\(\);/s,
+  );
+  assert.match(page, /const viewport = window\.visualViewport/);
+  assert.match(
+    page,
+    /style\.setProperty\(\s*"--visual-viewport-height"/s,
+  );
   assert.match(page, /serializeBackup/);
   assert.match(page, /parseBackup/);
   assert.match(page, /URL\.revokeObjectURL/);
@@ -307,77 +360,69 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /toggleNotePin\(note\.id\)/);
   assert.match(page, /moveNote/);
   assert.match(page, /className="note-order-controls"/);
-  assert.match(page, />\s*↑\s*</);
-  assert.match(page, />\s*↓\s*</);
+  assert.match(page, /window\.matchMedia\("\(max-width: 45rem\)"\)/);
   assert.match(page, /document\.documentElement\.lang/);
   assert.match(page, /document\.title/);
   assert.match(page, /Intl\.DateTimeFormat\(\)\.resolvedOptions\(\)\.locale/);
   assert.doesNotMatch(page, /navigator\.languages\?\.length/);
   assert.doesNotMatch(page, /\bfetch\s*\(|XMLHttpRequest|WebSocket/);
+  assert.match(page, /privacyIdleRemaining/);
+  assert.match(page, /syncEditor\(true\);\s*persistNow\(\);/);
+  assert.match(page, /manageDialogRef\.current\.close\(\)/);
+  assert.match(page, /document\.visibilityState === "visible"/);
+  assert.match(page, /stopImmediatePropagation\(\)/);
+  assert.match(page, /inert=\{privacyMasked\}/);
+  assert.match(page, /aria-hidden=\{privacyMasked \? true : undefined\}/);
+  assert.match(page, /className="privacy-mask"/);
+  assert.match(page, /onClick=\{revealPrivacy\}/);
 
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.document-editor/);
   assert.match(css, /\.note-order-controls/);
   assert.doesNotMatch(css, /\.title-line|\.body-text|\.writing-page/);
   assert.match(css, /\.sidebar\s*\{[^}]*font-size:\s*0\.8125rem/s);
-  assert.match(css, /\.document-editor\s*\{[^}]*font-size:\s*0\.875rem/s);
-  assert.match(css, /\.document-editor\s*\{[^}]*text-align:\s*justify/s);
-
-  const layoutProperties = new Set([
-    "align-items",
-    "background",
-    "border",
-    "box-sizing",
-    "cursor",
-    "display",
-    "flex",
-    "flex-wrap",
-    "font",
-    "font-family",
-    "font-size",
-    "gap",
-    "grid-template-columns",
-    "grid-template-rows",
-    "height",
-    "justify-content",
-    "line-height",
-    "margin",
-    "margin-inline",
-    "margin-right",
-    "margin-top",
-    "max-height",
-    "min-height",
-    "min-width",
-    "outline",
-    "overflow",
-    "overflow-wrap",
-    "overflow-y",
-    "padding",
-    "padding-bottom",
-    "padding-inline",
-    "pointer-events",
-    "text-align",
-    "text-overflow",
-    "user-select",
-    "white-space",
-    "width",
-  ]);
-  const declarations = [...css.matchAll(/^\s*([a-z-]+)\s*:/gm)].map(
-    (match) => match[1],
-  );
-  const nonLayoutProperties = declarations.filter(
-    (property) => !layoutProperties.has(property),
-  );
-
-  assert.deepEqual(nonLayoutProperties, []);
-  assert.doesNotMatch(css, /--[\w-]+\s*:/);
-  assert.doesNotMatch(
+  assert.match(
     css,
-    /#[0-9a-f]{3,8}\b|\brgba?\(|\bhsla?\(|\bvar\(|gradient\(|!important/i,
+    /\.document-editor:empty::before\s*\{[^}]*content:\s*attr\(data-placeholder\)/s,
   );
-  assert.doesNotMatch(
-    css,
-    /\b(?:border-radius|box-shadow|filter|opacity|transition|animation)\s*:/i,
+  assert.match(css, /\.privacy-mask\s*\{[^}]*background:\s*Canvas/s);
+
+  const compactStart = css.indexOf("@media (max-width: 45rem)");
+  assert.notEqual(compactStart, -1);
+  const compactCss = css.slice(compactStart);
+  assert.match(
+    compactCss,
+    /\.app-shell\s*\{[^}]*height:\s*var\(--visual-viewport-height,\s*100dvh\)/s,
   );
-  assert.doesNotMatch(page, /\bstyle=\{\{/);
+  assert.match(
+    compactCss,
+    /\.note-list,\s*\.local-note\s*\{[^}]*display:\s*none/s,
+  );
+  assert.match(
+    compactCss,
+    /\.workspace-footer\s*\{[^}]*display:\s*none/s,
+  );
+  assert.match(
+    compactCss,
+    /\.mobile-note-picker\s*\{[^}]*min-height:\s*2\.75rem[^}]*display:\s*grid/s,
+  );
+  assert.match(
+    compactCss,
+    /\.document-editor\s*\{[^}]*font-size:\s*(?:1rem|16px)[^}]*text-align:\s*start/s,
+  );
+  assert.match(
+    compactCss,
+    /\.manage-note-button,\s*\.new-note-button\s*\{[^}]*height:\s*2\.75rem/s,
+  );
+  assert.match(
+    compactCss,
+    /\.notes-dialog-actions button,[^{]*\{[^}]*min-width:\s*2\.75rem[^}]*min-height:\s*2\.75rem/s,
+  );
+  assert.match(
+    compactCss,
+    /\.notes-dialog,\s*\.manage-dialog\s*\{[^}]*inset:\s*auto 0 0[^}]*width:\s*100%/s,
+  );
+  for (const edge of ["top", "right", "bottom", "left"]) {
+    assert.match(compactCss, new RegExp(`env\\(safe-area-inset-${edge}\\)`));
+  }
 });

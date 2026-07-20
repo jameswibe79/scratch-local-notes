@@ -18,6 +18,7 @@ import {
   documentTextToFields,
   fieldsToDocumentText,
 } from "./note-text.mjs";
+import { privacyIdleRemaining } from "./privacy.mjs";
 import {
   canMoveNote,
   moveNote,
@@ -143,11 +144,15 @@ export default function Home() {
   const [accessMode, setAccessMode] = useState<AccessMode>("checking");
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [compactLayout, setCompactLayout] = useState(false);
+  const [privacyMasked, setPrivacyMasked] = useState(false);
 
   const editorRef = useRef<HTMLElement>(null);
   const textRef = useRef(text);
   const manageDialogRef = useRef<HTMLDialogElement>(null);
+  const notesDialogRef = useRef<HTMLDialogElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
+  const privacyMaskRef = useRef<HTMLButtonElement>(null);
   const editorNoteIdRef = useRef<string | null>(null);
   const composingRef = useRef(false);
   const draggedNoteIdRef = useRef<string | null>(null);
@@ -166,6 +171,9 @@ export default function Home() {
   const saveTimerRef = useRef<number | null>(null);
   const deleteTimerRef = useRef<number | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
+  const privacyMaskedRef = useRef(false);
+  const lastActivityAtRef = useRef(0);
+  const privacyTimerRef = useRef<number | null>(null);
 
   const activeNote = useMemo(
     () => notes.find((note) => note.id === activeId) ?? notes[0],
@@ -268,11 +276,11 @@ export default function Home() {
         if (writeAccessRef.current) persistNow();
         applyState(notesRef.current, id, writeAccessRef.current);
       }
-      if (options.focusEditor) {
+      if (options.focusEditor && !compactLayout) {
         focusWritingArea();
       }
     },
-    [applyState, focusWritingArea, persistNow],
+    [applyState, compactLayout, focusWritingArea, persistNow],
   );
 
   const addNote = useCallback(() => {
@@ -350,12 +358,20 @@ export default function Home() {
         deleteTimerRef.current = null;
       }, 8000);
 
-      const selectedIndex = nextNotes.findIndex(
-        (item) => item.id === nextActiveId,
-      );
-      window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
+      if (!compactLayout) {
+        const selectedIndex = nextNotes.findIndex(
+          (item) => item.id === nextActiveId,
+        );
+        window.setTimeout(() => tabRefs.current[selectedIndex]?.focus(), 0);
+      }
     },
-    [applyState, persistSnapshot, showFeedback, updateDeletedNote],
+    [
+      applyState,
+      compactLayout,
+      persistSnapshot,
+      showFeedback,
+      updateDeletedNote,
+    ],
   );
 
   const undoDelete = useCallback(() => {
@@ -398,9 +414,10 @@ export default function Home() {
       deleteTimerRef.current = null;
     }
     showFeedback(textRef.current.restored);
-    focusWritingArea();
+    if (!compactLayout) focusWritingArea();
   }, [
     applyState,
+    compactLayout,
     focusWritingArea,
     persistSnapshot,
     showFeedback,
@@ -514,13 +531,14 @@ export default function Home() {
             ? textRef.current.backupRestored
             : textRef.current.saveFailed,
         );
-        focusWritingArea();
+        if (!compactLayout) focusWritingArea();
       } catch {
         showFeedback(textRef.current.backupInvalid);
       }
     },
     [
       applyState,
+      compactLayout,
       focusWritingArea,
       persistSnapshot,
       showFeedback,
@@ -664,6 +682,39 @@ export default function Home() {
     window.addEventListener("languagechange", applySystemLanguage);
     return () => {
       window.removeEventListener("languagechange", applySystemLanguage);
+    };
+  }, []);
+
+  useEffect(() => {
+    const compactQuery = window.matchMedia("(max-width: 45rem)");
+    const applyCompactLayout = () => setCompactLayout(compactQuery.matches);
+
+    applyCompactLayout();
+    compactQuery.addEventListener("change", applyCompactLayout);
+    return () => {
+      compactQuery.removeEventListener("change", applyCompactLayout);
+    };
+  }, []);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const updateViewportHeight = () => {
+      const height = viewport?.height ?? window.innerHeight;
+      document.documentElement.style.setProperty(
+        "--visual-viewport-height",
+        `${Math.round(height)}px`,
+      );
+    };
+
+    updateViewportHeight();
+    viewport?.addEventListener("resize", updateViewportHeight);
+    window.addEventListener("resize", updateViewportHeight);
+    return () => {
+      viewport?.removeEventListener("resize", updateViewportHeight);
+      window.removeEventListener("resize", updateViewportHeight);
+      document.documentElement.style.removeProperty(
+        "--visual-viewport-height",
+      );
     };
   }, []);
 
@@ -845,6 +896,17 @@ export default function Home() {
   }, [activeNote, ready]);
 
   useEffect(() => {
+    if (!compactLayout) return;
+    const activeIndex = notesRef.current.findIndex(
+      (note) => note.id === activeId,
+    );
+    tabRefs.current[activeIndex]?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [activeId, compactLayout]);
+
+  useEffect(() => {
     const discardTransientDelete = () => {
       updateDeletedNote(null);
       if (deleteTimerRef.current !== null) {
@@ -996,6 +1058,7 @@ export default function Home() {
 
   useEffect(() => {
     const handleGlobalKeys = (event: globalThis.KeyboardEvent) => {
+      if (privacyMaskedRef.current) return;
       if (event.isComposing || composingRef.current) return;
       const command = event.metaKey || event.ctrlKey;
       if (
@@ -1058,6 +1121,9 @@ export default function Home() {
     event: ReactKeyboardEvent<HTMLDivElement>,
     index: number,
   ) => {
+    const previousKey = compactLayout ? "ArrowLeft" : "ArrowUp";
+    const nextKey = compactLayout ? "ArrowRight" : "ArrowDown";
+
     if (
       writeAccessRef.current &&
       event.shiftKey &&
@@ -1071,11 +1137,11 @@ export default function Home() {
     if (
       writeAccessRef.current &&
       event.altKey &&
-      (event.key === "ArrowUp" || event.key === "ArrowDown")
+      (event.key === previousKey || event.key === nextKey)
     ) {
       event.preventDefault();
       const current = notes[index];
-      const direction = event.key === "ArrowUp" ? -1 : 1;
+      const direction = event.key === previousKey ? -1 : 1;
       const nextNotes = moveNote(notesRef.current, current.id, direction);
       if (nextNotes === notesRef.current) return;
       applyState(nextNotes, current.id);
@@ -1092,8 +1158,8 @@ export default function Home() {
     }
 
     let nextIndex: number | null = null;
-    if (event.key === "ArrowDown") nextIndex = (index + 1) % notes.length;
-    if (event.key === "ArrowUp") {
+    if (event.key === nextKey) nextIndex = (index + 1) % notes.length;
+    if (event.key === previousKey) {
       nextIndex = (index - 1 + notes.length) % notes.length;
     }
     if (event.key === "Home") nextIndex = 0;
@@ -1115,6 +1181,111 @@ export default function Home() {
     [updateActiveNote],
   );
 
+  const maskForPrivacy = useCallback(() => {
+    if (privacyMaskedRef.current) return;
+
+    if (manageDialogRef.current?.open) {
+      manageDialogRef.current.close();
+    }
+    if (notesDialogRef.current?.open) {
+      notesDialogRef.current.close();
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+
+    composingRef.current = false;
+    syncEditor(true);
+    persistNow();
+    privacyMaskedRef.current = true;
+    setPrivacyMasked(true);
+  }, [persistNow, syncEditor]);
+
+  const revealPrivacy = useCallback(() => {
+    if (!privacyMaskedRef.current) return;
+
+    privacyMaskedRef.current = false;
+    lastActivityAtRef.current = Date.now();
+    setPrivacyMasked(false);
+    if (!compactLayout) focusWritingArea();
+  }, [compactLayout, focusWritingArea]);
+
+  useEffect(() => {
+    if (!ready) return;
+
+    if (privacyMasked) {
+      privacyMaskRef.current?.focus();
+      const revealFromKey = (event: globalThis.KeyboardEvent) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        revealPrivacy();
+      };
+
+      window.addEventListener("keydown", revealFromKey, true);
+      return () => window.removeEventListener("keydown", revealFromKey, true);
+    }
+
+    if (lastActivityAtRef.current === 0) {
+      lastActivityAtRef.current = Date.now();
+    }
+
+    const clearPrivacyTimer = () => {
+      if (privacyTimerRef.current !== null) {
+        window.clearTimeout(privacyTimerRef.current);
+        privacyTimerRef.current = null;
+      }
+    };
+
+    const checkInactivity = () => {
+      clearPrivacyTimer();
+      const remaining = privacyIdleRemaining(
+        lastActivityAtRef.current,
+        Date.now(),
+      );
+
+      if (remaining === 0) {
+        maskForPrivacy();
+        return;
+      }
+
+      privacyTimerRef.current = window.setTimeout(
+        checkInactivity,
+        remaining,
+      );
+    };
+
+    const recordActivity = () => {
+      if (!privacyMaskedRef.current) {
+        lastActivityAtRef.current = Date.now();
+      }
+    };
+    const checkWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        checkInactivity();
+      }
+    };
+
+    window.addEventListener("pointerdown", recordActivity);
+    window.addEventListener("pointermove", recordActivity);
+    window.addEventListener("keydown", recordActivity);
+    window.addEventListener("wheel", recordActivity);
+    window.addEventListener("input", recordActivity);
+    document.addEventListener("scroll", recordActivity, true);
+    document.addEventListener("visibilitychange", checkWhenVisible);
+    checkInactivity();
+
+    return () => {
+      clearPrivacyTimer();
+      window.removeEventListener("pointerdown", recordActivity);
+      window.removeEventListener("pointermove", recordActivity);
+      window.removeEventListener("keydown", recordActivity);
+      window.removeEventListener("wheel", recordActivity);
+      window.removeEventListener("input", recordActivity);
+      document.removeEventListener("scroll", recordActivity, true);
+      document.removeEventListener("visibilitychange", checkWhenVisible);
+    };
+  }, [maskForPrivacy, privacyMasked, ready, revealPrivacy]);
+
   const saveMessage = {
     loading: text.loading,
     dirty: text.saving,
@@ -1130,16 +1301,55 @@ export default function Home() {
   }[accessMode];
   const canWrite = accessMode === "write";
   const characterCount = fieldsToDocumentText(activeNote).replace(/\s/g, "").length;
+  const openNotesDialog = () => {
+    const dialog = notesDialogRef.current;
+    if (!dialog) return;
+
+    dialog.showModal();
+    window.requestAnimationFrame(() => {
+      dialog
+        .querySelector<HTMLElement>(
+          '.notes-dialog-select[aria-current="true"]',
+        )
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  };
+
   return (
-    <main className="app-shell" aria-busy={!ready}>
+    <>
+    <main
+      className="app-shell"
+      aria-busy={!ready}
+      inert={privacyMasked}
+      aria-hidden={privacyMasked ? true : undefined}
+    >
       <aside
         id="notes-sidebar"
         className="sidebar"
         aria-label={text.notesList}
       >
         <header className="sidebar-header">
-          <strong>{text.appName}</strong>
-          <small aria-label={text.count(notes.length)}>{notes.length}</small>
+          <strong className="app-name">{text.appName}</strong>
+          <small className="note-count" aria-label={text.count(notes.length)}>
+            {notes.length}
+          </small>
+          <button
+            type="button"
+            className="mobile-note-picker"
+            aria-label={text.openNotesList(
+              displayTitle(activeNote.title, text.unnamed),
+              notes.length,
+            )}
+            aria-haspopup="dialog"
+            onClick={openNotesDialog}
+          >
+            <span className="mobile-note-picker-title">
+              {displayTitle(activeNote.title, text.unnamed)}
+            </span>
+            <span className="mobile-note-picker-meta">
+              {text.characters(characterCount)} · {accessMessage}
+            </span>
+          </button>
           <button
             type="button"
             className="manage-note-button"
@@ -1147,7 +1357,7 @@ export default function Home() {
             title={text.manage}
             onClick={() => manageDialogRef.current?.showModal()}
           >
-            ⋯
+            {text.manage}
           </button>
           <button
             type="button"
@@ -1157,7 +1367,7 @@ export default function Home() {
             disabled={!canWrite}
             onClick={addNote}
           >
-            ＋
+            {text.newShort}
           </button>
         </header>
 
@@ -1165,7 +1375,7 @@ export default function Home() {
           className="note-list"
           role="tablist"
           aria-label={text.tabsLabel}
-          aria-orientation="vertical"
+          aria-orientation={compactLayout ? "horizontal" : "vertical"}
         >
           {notes.map((note, index) => {
             const selected = note.id === activeNote.id;
@@ -1193,7 +1403,7 @@ export default function Home() {
                       ? text.unpinWithTripleClick
                       : text.pinWithTripleClick
                   }
-                  draggable={canWrite}
+                  draggable={canWrite && !compactLayout}
                   onMouseDown={(event) => {
                     if (event.detail > 1) event.preventDefault();
                   }}
@@ -1247,29 +1457,41 @@ export default function Home() {
                   >
                     <button
                       type="button"
-                      aria-label={text.moveNoteUp(
-                        displayTitle(note.title, text.unnamed),
-                      )}
-                      title={text.moveUp}
+                      aria-label={
+                        compactLayout
+                          ? text.moveNoteEarlier(
+                              displayTitle(note.title, text.unnamed),
+                            )
+                          : text.moveNoteUp(
+                              displayTitle(note.title, text.unnamed),
+                            )
+                      }
+                      title={compactLayout ? text.moveEarlier : text.moveUp}
                       disabled={
                         !canWrite || !canMoveNote(notes, note.id, -1)
                       }
                       onClick={() => moveActiveNote(-1)}
                     >
-                      ↑
+                      {compactLayout ? "←" : "↑"}
                     </button>
                     <button
                       type="button"
-                      aria-label={text.moveNoteDown(
-                        displayTitle(note.title, text.unnamed),
-                      )}
-                      title={text.moveDown}
+                      aria-label={
+                        compactLayout
+                          ? text.moveNoteLater(
+                              displayTitle(note.title, text.unnamed),
+                            )
+                          : text.moveNoteDown(
+                              displayTitle(note.title, text.unnamed),
+                            )
+                      }
+                      title={compactLayout ? text.moveLater : text.moveDown}
                       disabled={
                         !canWrite || !canMoveNote(notes, note.id, 1)
                       }
                       onClick={() => moveActiveNote(1)}
                     >
-                      ↓
+                      {compactLayout ? "→" : "↓"}
                     </button>
                   </div>
                 )}
@@ -1297,8 +1519,10 @@ export default function Home() {
               suppressContentEditableWarning
               role="textbox"
               aria-label={text.editorLabel}
+              aria-placeholder={text.editorPlaceholder}
               aria-multiline="true"
               aria-readonly={!canWrite}
+              data-placeholder={text.editorPlaceholder}
               spellCheck="true"
               onInput={() => syncEditor()}
               onBlur={() => syncEditor(true)}
@@ -1316,27 +1540,153 @@ export default function Home() {
         </div>
 
         <footer className="workspace-footer">
-          <span aria-live="polite">
+          <span className="status-message" aria-live="polite">
             {deletedNote ? text.deleted : feedback ?? accessMessage}
           </span>
           {deletedNote && (
-            <button type="button" onClick={undoDelete}>
+            <button
+              type="button"
+              className="footer-action"
+              onClick={undoDelete}
+            >
               {text.undo}
             </button>
           )}
-          <span>{text.characters(characterCount)}</span>
-          <button type="button" onClick={copyCurrentNote}>
+          <span className="footer-character-count">
+            {text.characters(characterCount)}
+          </span>
+          <button
+            type="button"
+            className="footer-action"
+            onClick={copyCurrentNote}
+          >
             {text.copy}
           </button>
           <button
             type="button"
+            className="footer-action"
             disabled={!canWrite}
             onClick={() => removeNote(activeNote)}
           >
             {text.remove}
           </button>
         </footer>
+
+        {(feedback || deletedNote) && (
+          <div className="mobile-feedback" role="status" aria-live="polite">
+            <span className="status-message">
+              {deletedNote ? text.deleted : feedback}
+            </span>
+            {deletedNote && (
+              <button
+                type="button"
+                className="footer-action"
+                onClick={undoDelete}
+              >
+                {text.undo}
+              </button>
+            )}
+          </div>
+        )}
       </section>
+
+      <dialog
+        ref={notesDialogRef}
+        className="notes-dialog"
+        aria-labelledby="notes-dialog-title"
+      >
+        <form method="dialog" className="dialog-layout notes-dialog-layout">
+          <header className="dialog-header">
+            <strong id="notes-dialog-title">{text.notesDialogTitle}</strong>
+            <button value="close">{text.close}</button>
+          </header>
+
+          <div className="notes-dialog-list">
+            {notes.map((note, index) => {
+              const selected = note.id === activeNote.id;
+              const title = displayTitle(note.title, text.unnamed);
+              return (
+                <div
+                  key={note.id}
+                  className="notes-dialog-item"
+                  data-current={selected ? "true" : undefined}
+                >
+                  <button
+                    type="button"
+                    className="notes-dialog-select"
+                    aria-current={selected ? "true" : undefined}
+                    aria-label={text.noteListItemLabel(
+                      title,
+                      index + 1,
+                      notes.length,
+                      note.pinned === true,
+                    )}
+                    onClick={() => {
+                      selectNote(note.id);
+                      notesDialogRef.current?.close();
+                    }}
+                  >
+                    {selected ? <strong>{title}</strong> : <span>{title}</span>}
+                    {note.pinned === true && <small>{text.pinnedMark}</small>}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <section
+            className="notes-dialog-current"
+            aria-labelledby="notes-dialog-current-title"
+          >
+            <p id="notes-dialog-current-title">
+              {text.currentNote}: {displayTitle(activeNote.title, text.unnamed)}
+            </p>
+            <div className="notes-dialog-actions">
+              <button
+                type="button"
+                aria-pressed={activeNote.pinned === true}
+                disabled={!canWrite}
+                onClick={() => toggleNotePin(activeNote.id)}
+              >
+                {activeNote.pinned === true ? text.unpin : text.pin}
+              </button>
+              <button
+                type="button"
+                disabled={!canWrite || !canMoveNote(notes, activeNote.id, -1)}
+                onClick={() => moveActiveNote(-1)}
+              >
+                {text.moveEarlier}
+              </button>
+              <button
+                type="button"
+                disabled={!canWrite || !canMoveNote(notes, activeNote.id, 1)}
+                onClick={() => moveActiveNote(1)}
+              >
+                {text.moveLater}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  notesDialogRef.current?.close();
+                  void copyCurrentNote();
+                }}
+              >
+                {text.copy}
+              </button>
+              <button
+                type="button"
+                disabled={!canWrite}
+                onClick={() => {
+                  notesDialogRef.current?.close();
+                  removeNote(activeNote);
+                }}
+              >
+                {text.remove}
+              </button>
+            </div>
+          </section>
+        </form>
+      </dialog>
 
       <dialog
         ref={manageDialogRef}
@@ -1397,5 +1747,23 @@ export default function Home() {
         </form>
       </dialog>
     </main>
+
+      {privacyMasked && (
+        <button
+          ref={privacyMaskRef}
+          type="button"
+          className="privacy-mask"
+          autoFocus
+          aria-labelledby="privacy-mask-title"
+          aria-describedby="privacy-mask-description"
+          onClick={revealPrivacy}
+        >
+          <span className="privacy-mask-content">
+            <strong id="privacy-mask-title">{text.privacyHidden}</strong>
+            <small id="privacy-mask-description">{text.privacyReveal}</small>
+          </span>
+        </button>
+      )}
+    </>
   );
 }
