@@ -134,6 +134,15 @@ function focusEditor(element: HTMLElement | null) {
   selection.addRange(range);
 }
 
+function formatSavedAt(timestamp: number, language: "zh" | "en") {
+  return new Intl.DateTimeFormat(language === "zh" ? "zh-CN" : "en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(timestamp));
+}
+
 export default function Home() {
   const [language, setLanguage] = useState<"zh" | "en">("en");
   const text = UI_TEXT[language];
@@ -141,6 +150,7 @@ export default function Home() {
   const [activeId, setActiveId] = useState(firstNote.id);
   const [ready, setReady] = useState(false);
   const [saveState, setSaveState] = useState<SaveState>("loading");
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [accessMode, setAccessMode] = useState<AccessMode>("checking");
   const [deletedNote, setDeletedNote] = useState<DeletedNote | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -209,6 +219,7 @@ export default function Home() {
         lastStoredValueRef.current = serialized;
         canonicalValidatedRef.current = true;
         dirtyRef.current = false;
+        setLastSavedAt(Date.now());
         setSaveState("saved");
         return true;
       } catch {
@@ -652,6 +663,7 @@ export default function Home() {
           canonicalValidatedRef.current = false;
         }
       }
+      if (normalizeValue) setLastSavedAt(Date.now());
       setSaveState("saved");
       return true;
     } catch {
@@ -998,6 +1010,7 @@ export default function Home() {
           lastStoredValueRef.current = serialized;
           canonicalValidatedRef.current = true;
           dirtyRef.current = false;
+          setLastSavedAt(Date.now());
           setSaveState("saved");
           showFeedback(textRef.current.staleWindowIgnored);
         } catch {
@@ -1286,10 +1299,15 @@ export default function Home() {
     };
   }, [maskForPrivacy, privacyMasked, ready, revealPrivacy]);
 
+  const formattedSavedTime =
+    lastSavedAt === null ? null : formatSavedAt(lastSavedAt, language);
   const saveMessage = {
     loading: text.loading,
     dirty: text.saving,
-    saved: text.local,
+    saved:
+      formattedSavedTime === null
+        ? text.local
+        : text.savedAt(formattedSavedTime),
     error: text.saveError,
   }[saveState];
   const accessMessage = {
@@ -1299,6 +1317,12 @@ export default function Home() {
     unsupported: text.safeEditingUnavailable,
     blocked: text.localDataUnavailable,
   }[accessMode];
+  const compactAccessMessage =
+    accessMode === "write" &&
+    saveState === "saved" &&
+    formattedSavedTime !== null
+      ? text.savedAtCompact(formattedSavedTime)
+      : accessMessage;
   const canWrite = accessMode === "write";
   const characterCount = fieldsToDocumentText(activeNote).replace(/\s/g, "").length;
   const openNotesDialog = () => {
@@ -1347,7 +1371,7 @@ export default function Home() {
               {displayTitle(activeNote.title, text.unnamed)}
             </span>
             <span className="mobile-note-picker-meta">
-              {text.characters(characterCount)} · {accessMessage}
+              {text.characters(characterCount)} · {compactAccessMessage}
             </span>
           </button>
           <button

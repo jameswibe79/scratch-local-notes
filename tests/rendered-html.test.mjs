@@ -248,6 +248,13 @@ test("chooses the interface language from system language preferences", () => {
   assert.equal(getInterfaceLanguage(["", "zh-CN"]), "zh");
   assert.equal(getInterfaceLanguage(["ja-JP"]), "en");
   assert.equal(getInterfaceLanguage([]), "en");
+  assert.equal(UI_TEXT.zh.savedAt("08:09:10"), "已保存到本机 · 08:09:10");
+  assert.equal(
+    UI_TEXT.en.savedAt("08:09:10"),
+    "Saved on this device · 08:09:10",
+  );
+  assert.equal(UI_TEXT.zh.savedAtCompact("08:09:10"), "已保存 · 08:09:10");
+  assert.equal(UI_TEXT.en.savedAtCompact("08:09:10"), "Saved · 08:09:10");
   assert.deepEqual(Object.keys(UI_TEXT.zh).sort(), Object.keys(UI_TEXT.en).sort());
 });
 
@@ -299,6 +306,11 @@ test("supports local persistence and writing-first interactions", async () => {
   assert.match(page, /aria-readonly=\{!canWrite\}/);
   assert.match(page, /writeAccessRef\.current/);
   assert.match(page, /writerEpochRef\.current/);
+  assert.match(page, /const \[lastSavedAt, setLastSavedAt\] = useState/);
+  assert.match(page, /setLastSavedAt\(Date\.now\(\)\);\s*setSaveState\("saved"\)/);
+  assert.match(page, /formatSavedAt\(lastSavedAt, language\)/);
+  assert.match(page, /text\.savedAt\(formattedSavedTime\)/);
+  assert.match(page, /text\.savedAtCompact\(formattedSavedTime\)/);
   assert.match(page, /aria-multiline="true"/);
   assert.match(page, /documentTextToFields\(readEditorText\(editorRef\.current\)\)/);
   assert.match(page, /fieldsToDocumentText\(activeNote\)/);
@@ -378,6 +390,15 @@ test("supports local persistence and writing-first interactions", async () => {
 
   assert.match(css, /grid-template-columns:\s*13rem\s+minmax\(0, 1fr\)/);
   assert.match(css, /\.document-editor/);
+  assert.match(css, /--document-font-family:/);
+  assert.match(css, /--document-font-size:\s*0\.875rem/);
+  assert.match(css, /--document-line-height:\s*1\.7/);
+  assert.match(css, /--document-measure:\s*44rem/);
+  assert.match(css, /--document-text-align:\s*justify/);
+  assert.match(
+    css,
+    /@media print\s*\{\s*\.document-editor\s*\{[^}]*font-family:\s*var\(--document-font-family\)[^}]*font-size:\s*var\(--document-font-size\)[^}]*line-height:\s*var\(--document-line-height\)[^}]*text-align:\s*var\(--document-text-align\)/s,
+  );
   assert.match(css, /\.note-order-controls/);
   assert.doesNotMatch(css, /\.title-line|\.body-text|\.writing-page/);
   assert.match(css, /\.sidebar\s*\{[^}]*font-size:\s*0\.8125rem/s);
@@ -387,7 +408,7 @@ test("supports local persistence and writing-first interactions", async () => {
   );
   assert.match(css, /\.privacy-mask\s*\{[^}]*background:\s*Canvas/s);
 
-  const compactStart = css.indexOf("@media (max-width: 45rem)");
+  const compactStart = css.indexOf("@media screen and (max-width: 45rem)");
   assert.notEqual(compactStart, -1);
   const compactCss = css.slice(compactStart);
   assert.match(

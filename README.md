@@ -1,98 +1,99 @@
-# vinext-starter
+# Scratch Local Notes
 
-A clean full-stack starter running on
-[vinext](https://github.com/cloudflare/vinext), with optional Cloudflare D1 and
-Drizzle support.
+A small, privacy-focused notes app that keeps note content in the current browser. It is designed for quick drafts and temporary text without requiring an account or sending notes to an application database.
 
-## Prerequisites
+Live site: https://scratch.venerableananda.com
 
-- Node.js `>=22.13.0`
+## Features
 
-## Quick Start
+- Local-first persistence with `localStorage`
+- Multiple notes with pinning and manual ordering
+- Simplified Chinese and English interface
+- Copy, delete with short-lived undo, JSON backup, and restore
+- Single-writer protection to reduce accidental overwrites across tabs
+- Automatic privacy mask after five minutes of inactivity
+- Responsive desktop and mobile layouts
+- Print styling that follows the editor typography
+
+## Privacy model
+
+Note content is read from and written to browser storage by client-side code in `app/page.tsx`. The editor does not use `fetch`, XMLHttpRequest, or WebSocket to upload notes. The production Worker serves the application and static assets, but the app does not define a server-side notes store.
+
+This is a storage boundary, not encryption. Notes remain accessible to scripts running under the same origin, browser extensions with sufficient access, anyone using the same unlocked browser profile, and local backup files exported by the user. Clearing site data removes notes unless they were backed up first.
+
+## Requirements
+
+- Node.js 22.13 or newer
+- npm
+
+## Development
 
 ```bash
-npm install
+npm ci
 npm run dev
-npm run build
 ```
 
-This starter does not use `wrangler.jsonc`.
+Open the local URL printed by vinext.
 
-## Included Shape
+## Quality checks
 
-- edit site code under `app/`
-- `.openai/hosting.json` declares optional Sites D1 and R2 bindings
-- `vite.config.ts` simulates declared bindings for local development
-- `db/schema.ts` starts intentionally empty
-- `examples/d1/` contains an optional D1 example surface
-- `drizzle.config.ts` supports local migration generation when needed
-
-## Workspace Auth Headers
-
-OpenAI workspace sites can read the current user's email from
-`oai-authenticated-user-email`.
-
-SIWC-authenticated workspace sites may also receive
-`oai-authenticated-user-full-name` when the user's SIWC profile has a non-empty
-`name` claim. The full-name value is percent-encoded UTF-8 and is accompanied by
-`oai-authenticated-user-full-name-encoding: percent-encoded-utf-8`.
-
-Treat the full name as optional and fall back to email when it is absent:
-
-```tsx
-import { headers } from "next/headers";
-
-export default async function Home() {
-  const requestHeaders = await headers();
-  const email = requestHeaders.get("oai-authenticated-user-email");
-  const encodedFullName = requestHeaders.get("oai-authenticated-user-full-name");
-  const fullName =
-    encodedFullName &&
-    requestHeaders.get("oai-authenticated-user-full-name-encoding") ===
-      "percent-encoded-utf-8"
-      ? decodeURIComponent(encodedFullName)
-      : null;
-
-  const displayName = fullName ?? email;
-  // ...
-}
+```bash
+npm run lint
+npm test
 ```
 
-## Optional Dispatch-Owned ChatGPT Sign-In
+`npm test` creates a production build and runs the Node test suite.
 
-Import the ready-to-use helpers from `app/chatgpt-auth.ts` when the site needs
-optional or required ChatGPT sign-in:
+## Architecture
 
-- Use `getChatGPTUser()` for optional signed-in UI.
-- Use `requireChatGPTUser(returnTo)` for server-rendered pages that should send
-  anonymous visitors through Sign in with ChatGPT.
-- Use `chatGPTSignInPath(returnTo)` and `chatGPTSignOutPath(returnTo)` for
-  browser links or actions.
-- Pass a same-origin relative `returnTo` path for the destination after sign-in
-  or sign-out. The helper validates and safely encodes it.
-- Mark protected pages with `export const dynamic = "force-dynamic"` because
-  they depend on per-request identity headers.
+```mermaid
+flowchart TB
+  subgraph Browser[User browser]
+    UI[React notes interface]
+    Store[(localStorage)]
+    Backup[JSON backup file]
+    UI <--> Store
+    UI --> Backup
+    Backup --> UI
+  end
 
-Dispatch owns `/signin-with-chatgpt`, `/signout-with-chatgpt`, `/callback`, the
-OAuth cookies, and identity header injection. Do not implement app routes for
-those reserved paths. Routes that do not import and call the helper remain
-anonymous-compatible.
+  subgraph Cloudflare[Cloudflare Worker]
+    Worker[vinext application server]
+    Assets[Static assets]
+    Worker --> Assets
+  end
 
-SIWC establishes identity only; it does not prove workspace membership. Use the
-Sites hosting platform's access policy controls for workspace-wide restrictions,
-or enforce explicit server-side membership or allowlist checks.
+  Browser -->|HTML, JavaScript, and assets only| Cloudflare
+```
 
-Use SIWC for account pages, user-specific dashboards, saved records, and write
-actions tied to the current ChatGPT user. Leave public content anonymous.
+The repository includes empty Drizzle/D1 scaffolding and an example under `examples/d1/`, but the notes application does not bind or use D1 in production.
 
-## Useful Commands
+## Cloudflare deployment
 
-- `npm run dev`: start local development
-- `npm run build`: verify the vinext build output
-- `npm test`: build the starter and verify its rendered loading skeleton
-- `npm run db:generate`: generate Drizzle migrations after schema changes
+The Worker configuration is in `wrangler.jsonc`. Before deploying to your own Cloudflare account, review and replace the Worker name and custom-domain route.
 
-## Learn More
+```bash
+npx wrangler whoami
+npm run deploy:cloudflare:dry-run
+npm run deploy:cloudflare
+```
 
-- [vinext Documentation](https://github.com/cloudflare/vinext)
-- [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
+Running these commands can create or update Cloudflare resources. A local build or test does not deploy anything.
+
+The `.openai/hosting.json` file and related build integration are retained from the vinext starter for compatibility; Cloudflare Workers is the project's production target.
+
+## Project structure
+
+- `app/`: interface, persistence, privacy, localization, and metadata
+- `worker/`: Cloudflare Worker entry point
+- `tests/`: production-output and behavior checks
+- `public/`: icons and social preview image
+- `examples/d1/`: optional server-side storage example, not used by the app
+
+## Security
+
+Please report vulnerabilities privately as described in `SECURITY.md`. Do not include private note content, credentials, or other sensitive data in reports.
+
+## License
+
+MIT © 2026 jameswibe79. See `LICENSE`.

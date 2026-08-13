@@ -4,6 +4,11 @@
 
 :root {
   color-scheme: light dark;
+  --document-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --document-font-size: 0.875rem;
+  --document-line-height: 1.7;
+  --document-measure: 44rem;
+  --document-text-align: justify;
 }
 
 html,
@@ -15,7 +20,7 @@ body {
 body {
   margin: 0;
   overflow: hidden;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: var(--document-font-family);
   color: CanvasText;
   background: Canvas;
 }
@@ -197,14 +202,15 @@ button[aria-pressed="true"] {
   min-height: 0;
   margin: 0;
   padding: clamp(1.5rem, 6vh, 4.5rem)
-    max(1rem, calc((100% - 44rem) / 2)) 4rem;
+    max(1rem, calc((100% - var(--document-measure)) / 2)) 4rem;
   overflow-y: auto;
   outline: none;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font-size: 0.875rem;
-  line-height: 1.7;
-  text-align: justify;
+  font-family: var(--document-font-family);
+  font-size: var(--document-font-size);
+  line-height: var(--document-line-height);
+  text-align: var(--document-text-align);
 }
 
 .document-editor:empty::before {
@@ -357,7 +363,7 @@ dialog::backdrop {
   justify-content: center;
 }
 
-@media (max-width: 45rem) {
+@media screen and (max-width: 45rem) {
   .app-shell {
     position: relative;
     height: var(--visual-viewport-height, 100dvh);
@@ -562,5 +568,14 @@ dialog::backdrop {
 
   .notes-dialog-current > p {
     margin: 0;
+  }
+}
+
+@media print {
+  .document-editor {
+    font-family: var(--document-font-family);
+    font-size: var(--document-font-size);
+    line-height: var(--document-line-height);
+    text-align: var(--document-text-align);
   }
 }
